@@ -1,0 +1,15 @@
+{
+	"name": "uvm-prototype",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"engines": { "node": ">=22" },
+	"scripts": {
+		"build:runtime": "cargo build --workspace",
+		"build:counter": "node tools/uvm.mjs build examples/counter/app.tsx -o out/counter.uvm",
+		"sim": "node tools/uvm.mjs run out/counter.uvm",
+		"test": "cargo build --workspace && cargo test --workspace && node --test tests/*.test.mjs",
+		"test:gui": "node tools/uvm.mjs build examples/counter/app.tsx -o out/counter.uvm && node tools/uvm.mjs run out/counter.uvm --smoke-test"
+	},
+	"dependencies": { "typescript": "5.9.3" }
+}
