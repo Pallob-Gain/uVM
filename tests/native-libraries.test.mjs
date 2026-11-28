@@ -8,7 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { bindLibrary, nativeRegistryForProject, prepareNativeBuild, versionMatches } from '../tools/libraries.mjs';
-import { nativeType } from '../tools/bindgen.mjs';
+import { declarations, nativeType } from '../tools/bindgen.mjs';
+import ts from 'typescript';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
@@ -27,6 +28,28 @@ test('native signatures require explicit pointer ownership and bounded integer c
 	assert.throws(()=>nativeType('const char *','const char *',true),/ownership/);
 	assert.throws(()=>nativeType('void *'),/unsupported/);
 	assert.throws(()=>nativeType('uint64_t'),/unsupported/);
+});
+
+test('native buffer declarations accept managed input views and retain immutable result types',()=>{
+	const output=path.join(root,'out');fs.mkdirSync(output,{recursive:true});
+	const directory=fs.mkdtempSync(path.join(output,'buffer-native-types-'));
+	try{
+		fs.writeFileSync(path.join(directory,'binding.d.ts'),declarations({exports:[{name:'echo',parameters:[{name:'bytes',type:'buffer'}],result:{type:'buffer'}}]}));
+		const file=path.join(directory,'main.ts');
+		const source=`import {echo} from './binding';
+const storage=new ArrayBuffer(8);
+echo(storage);echo(new Uint8Array(storage,2,3));echo(new DataView(storage));echo(Buffer.alloc(4));
+const result=echo(new Uint16Array(2));echo(result);`;
+		fs.writeFileSync(file,source);
+		const config=ts.readConfigFile(path.join(root,'tsconfig.json'),ts.sys.readFile);
+		const options=ts.parseJsonConfigFileContent(config.config,ts.sys,root).options;
+		const diagnose=()=>ts.getPreEmitDiagnostics(ts.createProgram([file,path.join(root,'sdk/buffer.d.ts')],options));
+		assert.deepEqual(diagnose().map(d=>ts.flattenDiagnosticMessageText(d.messageText,'\n')),[]);
+		fs.writeFileSync(file,source+'\nresult[0]=1;');
+		assert.ok(diagnose().some(d=>/only permits reading|read.only/.test(ts.flattenDiagnosticMessageText(d.messageText,'\n'))));
+	}finally{
+		assert.equal(path.dirname(directory),output);fs.rmSync(directory,{recursive:true,force:true});
+	}
 });
 
 test('Clang bindings execute real C++ code through compiled UVM9 native imports',{

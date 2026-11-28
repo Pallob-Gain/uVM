@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "driver/spi_master.h"
@@ -14,6 +15,7 @@
 #include "esp_lcd_panel_vendor.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -28,6 +30,16 @@ static int panel_bus = -1;
 static int panel_pins[6] = {-1, -1, -1, -1, -1, -1};
 static int uart_pins[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
 static const esp_partition_t *asset_partition;
+
+double uvm_wall_time_ms(void) {
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    return (double)now.tv_sec * 1000.0 + (double)(now.tv_usec / 1000);
+}
+
+double uvm_monotonic_us(void) {
+    return (double)esp_timer_get_time();
+}
 
 static bool valid_pin(uint32_t pin) {
     if (pin >= 49 || (pin >= 22 && pin <= 34)) return false;

@@ -23,7 +23,7 @@ export const RESOURCE_BINDINGS = Object.freeze([
 
 export const STATIC_METHOD_BINDINGS = Object.freeze([
 	{ source: types, type: 'Uart', member: 'read', handleKind: 'uart', opcode: 'SERIAL_READ', parameters: [], result: 'number|null', minimumVersion: 3 },
-	{ source: types, type: 'Uart', member: 'write', handleKind: 'uart', opcode: 'SERIAL_WRITE', parameters: [['number', 'string', 'SerialBuffer']], result: 'void', minimumVersion: 3 },
+	{ source: types, type: 'Uart', member: 'write', handleKind: 'uart', opcode: 'SERIAL_WRITE', parameters: [['number', 'string', 'buffer']], result: 'void', minimumVersion: 3 },
 ]);
 
 const receive = {

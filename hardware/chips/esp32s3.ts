@@ -663,6 +663,7 @@ export default {
 		0,
 		1
 	],
+	"peripherals": { "adcPins": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "ledcChannels": 4, "pcntUnits": 4, "mcpwmGroups": 2, "rmtTxChannels": 4 },
 	"uartPorts": [
 		0,
 		1,

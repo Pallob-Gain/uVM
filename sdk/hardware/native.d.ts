@@ -1,7 +1,7 @@
 // uVM GPIO native contracts. Project license not yet selected.
 import type { GpioInput, GpioOutput } from './types';
 
-export interface GpioInputOptions { pin: number; pull?: 'none' | 'up' | 'down' }
+export interface GpioInputOptions { pin: number; pull?: 'none' | 'up' | 'down'; edge?: 'rising' | 'falling' | 'both'; debounceMs?: number }
 export interface GpioOutputOptions { pin: number; initial?: boolean }
 
 /** Static resource declarations: options must be known during compilation. */

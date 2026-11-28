@@ -7,6 +7,9 @@ pub(super) fn instruction(opcode: u8, a: usize, b: usize, c: usize) -> Instructi
 
 pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
     Function {
+        arity: 0,
+        captures: 0,
+        is_async: false,
         name: "test".into(),
         registers,
         handler_at: vec![None; code.len()],
@@ -132,7 +135,7 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
                 u32_bytes(&mut payload, value.len());
                 payload.extend_from_slice(value.as_bytes());
             }
-            Value::Error(_) | Value::Buffer(_) | Value::Gpio(_) | Value::Watchdog(_) => {
+            _ => {
                 panic!("Object values cannot appear in the constant pool")
             }
         }

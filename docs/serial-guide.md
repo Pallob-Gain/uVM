@@ -51,7 +51,7 @@ GPIO17/18 are example TX/RX assignments accepted by the current reference profil
 | `dataBits` | 5..8; default 8 |
 | `parity` | `'none'`, `'odd'`, or `'even'`; default `'none'` |
 | `stopBits` | 1 or 2; default 1 |
-| `write(value)` | Accepts a received buffer, one integer byte 0..255, or a UTF-8 string; adds no newline |
+| `write(value)` | Accepts received buffers, ArrayBuffers, supported binary views, one integer byte 0..255, or a UTF-8 string; adds no newline |
 | `onData(buffer => { ... })` | One synchronous callback receiving an immutable byte buffer for each incoming chunk |
 | `read()`, `onReadable(() => { ... })` | Legacy FIFO API retained for older applications; do not combine `onReadable` and `onData` on one UART |
 
@@ -68,7 +68,9 @@ Register `onData` at entry top level with one synchronous arrow function and a s
 | `serial.write(buffer)` | Echo or forward the exact received bytes, including NUL and `0xff` |
 | `console.log(buffer)` | Diagnostic hexadecimal representation such as `<Buffer 00 ff>` |
 
-Buffers are immutable and local to the callback; local aliases are allowed. They cannot be constructed, mutated, saved in state cells, or used as general arrays. The optional `toString` encoding must be a literal `'utf8'` or `'hex'`. Buffer slicing, iterators, and Node.js Buffer APIs beyond the operations above are not implemented. Invalid byte indices cause a fatal runtime trap; check the length before reading a protocol field. Scalars derived from a buffer can be saved in scalar state normally.
+Received `SerialBuffer` chunks remain immutable; local aliases are allowed. Their optional `toString` encoding must be a literal `'utf8'` or `'hex'`. Invalid SerialBuffer indices cause a fatal runtime trap; check the length before reading a protocol field. Scalars derived from a buffer can be saved in scalar state normally, but buffers cannot enter scalar state.
+
+Use `Buffer.from(received)` to make an independent writable copy. UVM11 also provides ArrayBuffer, typed arrays, DataView, and mutable Buffer construction, slicing, encoding, and packet fields; see the [buffer guide](buffer-guide.md). `serial.write(view)` sends only that view's byte range. Multi-byte typed arrays send raw storage bytes; use explicit endian DataView/Buffer methods when creating protocol fields. The existing UART TX limits still apply.
 
 Serial input is a byte stream: a chunk can contain part of a UTF-8 character or several lines. A callback is not a complete-message notification. `toString('utf8')` decodes only that chunk, so it cannot reconstruct a character split between callbacks. Code that needs messages must define its framing. Incoming `onData` bytes are consumed by delivery and are not duplicated in the legacy `read()` queue. Returning without reading every byte still consumes the chunk. GPIO input changes do not invoke callbacks; timers and GPIO interrupts remain future work.
 

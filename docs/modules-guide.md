@@ -28,11 +28,47 @@ console.log(twice(21));
 
 Named synchronous functions use the same compilation path in application and SDK source. Named import aliases, named source re-exports, type-only imports, module-local static constants, and static objects containing function references are supported. Only reachable function bodies are linked. Local variables and parameters resolve by TypeScript symbol identity, so a caller's similarly named variable cannot change a helper's meaning.
 
-Functions may accept and return supported scalar values, restricted Error values, GPIO handles, and callback-local SerialBuffers. Serial buffers retain their existing event lifetime. Helpers can call other helpers, including recursion, with at most 32 active frames including the entry/callback/binding root, 32 arguments per function, and 256 registers per function. Calls share instruction and live-value budgets. Explicit exceptions propagate through calls, preserving catch/finally behavior; fatal VM limits remain uncatchable.
+Functions may accept and return supported scalar values, restricted Error values, GPIO handles, SerialBuffers, and UVM11 ArrayBuffer/typed-array/DataView/Buffer values. Binary views retain their shared backing storage; see the [buffer guide](buffer-guide.md). Helpers can call other helpers, including recursion, with at most 32 active frames including the entry/callback/binding root, 32 arguments per function, and 256 registers per function. Calls share instruction and live-value budgets. Explicit exceptions propagate through calls, preserving catch/finally behavior; fatal VM limits remain uncatchable.
 
-Functions require simple, required parameters. Default/optional/rest/destructured parameters, generic functions, async functions, generators, arbitrary function values, closures, import cycles, default runtime imports, and namespace imports are unsupported. General runtime objects and arrays remain unsupported. Imported modules may define functions, types, and inert configuration; they cannot execute top-level effects. A static function namespace is a compile-time lookup table, not a mutable runtime object.
+Functions require simple, required parameters. Default/optional/rest/destructured parameters, generic functions, generators, import cycles, default runtime imports, and namespace imports are unsupported. Async functions and supported function values/closures use [UVM10](spec/package-v10.md); see the [async guide](async-guide.md). General runtime objects and arrays remain unsupported. Imported modules may define functions, types, and inert configuration; they cannot execute top-level effects. A static function namespace is a compile-time lookup table, not a mutable runtime object.
 
 Pure helpers may appear in text, visibility, and Progress bindings. State reads inside a helper remain reactive. Hardware reads/writes, logging, state writes, Error construction, and exception handling/throws are forbidden there even through nested helper calls. Local computation and local variable updates are allowed.
+
+## Static component composition
+
+An application built from a `main.ts` entry can import named TSX components and compose them with JSX. Components expand to the existing retained widget tree during compilation, with no additional runtime objects, wrapper widgets, or package-format change.
+
+```tsx
+// counter-panel.tsx
+import { View, Text, Button } from '@uvm/ui';
+import type { State } from '@uvm/ui';
+
+interface Props { count: State<number>; title: string }
+
+export function CounterPanel(props: Props) {
+	return (
+		<View>
+			<Text>{props.title}: {props.count.value}</Text>
+			<Button onClick={() => props.count.value++}>Increase</Button>
+		</View>
+	);
+}
+```
+
+```tsx
+// app.tsx
+import { View, state } from '@uvm/ui';
+import { CounterPanel } from './counter-panel';
+
+export function App() {
+	const count = state(0);
+	return <View><CounterPanel count={count} title="Counter" /></View>;
+}
+```
+
+Use either no parameters or one named props parameter. Pass state handles by reference or static scalar props; a component accesses them as `props.count.value` or `props.title`. Component-local `const count = state(0)` creates separate state for each instance. Props/state context is retained for compiled bindings and callbacks, including delayed callbacks from repeated instances.
+
+Component bodies contain state declarations followed by a single static JSX return. Dynamic widget creation, recursive components, async rendering functions, spread attributes, component children/slots, destructured props, and arbitrary object/function props remain unsupported. Event handlers can use the separately supported runtime language features, including async/await. Component expansion is bounded by the existing state/widget limits and a maximum nesting depth of 32. Shared state and view-specific layouts in the [Smart Hub](smart-hub-guide.md#source-organization) demonstrate this organization.
 
 ## GPIO source module
 
@@ -111,6 +147,6 @@ The current static native instruction layouts support a value-returning operatio
 
 TypeScript checks argument shapes. The compiler recognizes native declarations by trusted source and symbol identity, rather than treating every method with the same spelling as a hardware operation. Build descriptors receive statically evaluated configuration; they do not execute application source.
 
-Resource options and UART method/callback dispatch now belong to SDK definitions. The TSX renderer, reactive state, console, Error, and immutable-buffer language operations retain dedicated lowering. New native operations still require matching declarations, registry metadata, Rust implementation, and validation tests. General object support, dynamic resource creation, and runtime bus/UART/display handle values remain later work.
+Resource options and UART method/callback dispatch now belong to SDK definitions. The TSX renderer, reactive state, console, Error, and binary-memory language operations retain dedicated lowering. `compiler/buffers.mjs` owns the buffer built-ins; their runtime semantics are shared by interpreter and AOT. Buffer operations are rejected in reactive bindings, including through helper calls. New native operations still require matching declarations, registry metadata, Rust implementation, and validation tests. General object support, dynamic resource creation, and runtime bus/UART/display handle values remain later work.
 
 Ordinary calls and materialized handles select [UVM9](spec/package-v9.md). Existing applications that use only earlier features retain their prior format, including direct static GPIO reads/writes and UART operations. Moving static resource definitions into SDK modules does not change the wire format. See the [source-module decision](decisions/0009-sdk-modules-and-native-bindings.md) and [resource-binding decision](decisions/0010-sdk-resource-definitions.md) for the migration rationale.

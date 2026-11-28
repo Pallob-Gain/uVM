@@ -95,6 +95,8 @@ Only explicit application `throw` is catchable. A catch does not roll back work 
 | Failure | Result |
 | --- | --- |
 | Explicit throw inside a matching try block | Catch receives the thrown value and can continue or rethrow |
+| Awaiting a rejected Promise | Throw at the await site; matching catch and finalizers run, including async finalizers |
+| Rejected Promise without a handler at a microtask checkpoint | Application panic with console.error and scheduled-work cleanup |
 | Explicit throw with no matching catch | Applicable finalizers run, then application panic unless a finalizer overrides the throw |
 | Invalid runtime operand/native value or exhausted instruction/string/log/TX limit | Fatal runtime panic; application catch/finally blocks are bypassed |
 | Unsupported syntax, TypeScript error, or invalid static hardware declaration | Build error; no application bytecode runs |
@@ -107,7 +109,7 @@ Catch and finally do not reset or bypass execution limits. The compiler lowers f
 
 ## Console and runtime status
 
-`console.log` and `console.error` accept scalars, Error values, and caught `unknown` values from uVM's supported value set; `any`, undefined, and general objects are rejected. An Error prints as `Error: message`, or `Error` for an empty message. Both methods keep message order and share one per-command quota: at most 256 entries and 65,536 aggregate UTF-8 bytes. `console.error` messages appear in red; their message strings are unchanged. The Console pane retains its separate bounded display history, as described under [logging](application-guide.md#logging).
+`console.log` and `console.error` accept uVM's supported values and caught `unknown` values; general objects and arbitrary `any` values remain unsupported. An Error prints as `Error: message`, or `Error` for an empty message. The prototype represents `undefined` internally as null, so its console text is `null`. Supported function values print `[Function]`; Promises print `[object Promise]`. Both console methods keep message order and share one per-command/async-turn quota: at most 256 entries and 65,536 aggregate UTF-8 bytes. `console.error` messages appear in red; their message strings are unchanged. The Console pane retains its separate bounded display history, as described under [logging](application-guide.md#logging).
 
 An uncaught Error appears as `PANIC: Uncaught Error: message`; an uncaught scalar appears as `PANIC: Uncaught throw: value`; a fatal VM trap appears as `PANIC: Runtime error: message`. Diagnostics include function/phase context. The runtime retains earlier bounded logs and records the failure separately, so a full log quota cannot hide the reason for failure.
 

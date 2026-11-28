@@ -7,9 +7,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 pub mod aot;
+mod async_state;
+mod buffers;
+pub use buffers::{valid_buffer_operation, MAX_BUFFER_BYTES};
+mod date;
 mod execution;
 mod hardware;
 pub mod native;
+mod peripherals;
 pub mod platform;
 mod system;
 use hardware::Hardware;
@@ -36,19 +41,28 @@ type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug)]
 struct ErrorValue {
+    name: &'static str,
     message: String,
 }
 
 #[derive(Clone, Debug)]
 enum Value {
+    Uninitialized,
     Null,
     Number(f64),
     Bool(bool),
     String(String),
     Error(Rc<ErrorValue>),
     Buffer(Rc<[u8]>),
+    ArrayBuffer(Rc<buffers::Backing>),
+    ByteView(Rc<buffers::View>),
     Gpio(Rc<native::GpioHandle>),
+    Peripheral(Rc<peripherals::Handle>),
     Watchdog(Rc<system::WatchdogHandle>),
+    Cell(Rc<std::cell::RefCell<Value>>),
+    Callable(Rc<async_state::Callable>),
+    Promise(Rc<std::cell::RefCell<async_state::Promise>>),
+    Date(Rc<f64>),
 }
 
 impl PartialEq for Value {
@@ -60,8 +74,15 @@ impl PartialEq for Value {
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
             (Self::Buffer(a), Self::Buffer(b)) => Rc::ptr_eq(a, b),
+            (Self::ArrayBuffer(a), Self::ArrayBuffer(b)) => Rc::ptr_eq(a, b),
+            (Self::ByteView(a), Self::ByteView(b)) => Rc::ptr_eq(a, b),
             (Self::Gpio(a), Self::Gpio(b)) => Rc::ptr_eq(a, b),
+            (Self::Peripheral(a), Self::Peripheral(b)) => Rc::ptr_eq(a, b),
             (Self::Watchdog(a), Self::Watchdog(b)) => Rc::ptr_eq(a, b),
+            (Self::Cell(a), Self::Cell(b)) => Rc::ptr_eq(a, b),
+            (Self::Callable(a), Self::Callable(b)) => Rc::ptr_eq(a, b),
+            (Self::Promise(a), Self::Promise(b)) => Rc::ptr_eq(a, b),
+            (Self::Date(a), Self::Date(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -97,12 +118,22 @@ impl Value {
     fn display(&self) -> String {
         match self {
             Self::Gpio(handle) => handle.display(),
+            Self::Peripheral(handle) => handle.display(),
             Self::Watchdog(_) => "<Watchdog>".into(),
+            Self::Cell(_) => "<Cell>".into(),
+            Self::Callable(_) => "[Function]".into(),
+            Self::Promise(_) => "[object Promise]".into(),
+            Self::Date(time) => date::iso(**time).unwrap_or_else(|_| "Invalid Date".into()),
+            Self::ArrayBuffer(value) => {
+                format!("<ArrayBuffer byteLength={}>", value.bytes.borrow().len())
+            }
+            Self::ByteView(value) => value.display(),
+            Self::Uninitialized => "<uninitialized>".into(),
             Self::Null => "null".into(),
             Self::Bool(value) => value.to_string(),
             Self::String(value) => value.clone(),
-            Self::Error(value) if value.message.is_empty() => "Error".into(),
-            Self::Error(value) => format!("Error: {}", value.message),
+            Self::Error(value) if value.message.is_empty() => value.name.into(),
+            Self::Error(value) => format!("{}: {}", value.name, value.message),
             Self::Buffer(value) => {
                 let mut output = String::from("<Buffer");
                 for byte in value.iter() {
@@ -165,6 +196,9 @@ struct Handler {
 
 #[derive(Debug)]
 struct Function {
+    arity: usize,
+    captures: usize,
+    is_async: bool,
     name: String,
     registers: usize,
     code: Vec<Instruction>,
@@ -480,6 +514,9 @@ impl Package {
             b"UVM7" => 7,
             b"UVM8" => 8,
             b"UVM9" => 9,
+            b"UVMA" => 10,
+            b"UVMB" => 11,
+            b"UVMC" => 12,
             _ => return Err("invalid package magic".into()),
         };
         if header.u16()? != version || header.u16()? != version {
@@ -582,6 +619,9 @@ impl Package {
                 });
             }
             let function = Function {
+                arity: 0,
+                captures: 0,
+                is_async: false,
                 name,
                 registers,
                 code,
@@ -661,7 +701,7 @@ impl Package {
             }
             events[widget] = Some(function);
         }
-        let (startup, hardware) = if version >= 2 {
+        let (startup, mut hardware) = if version >= 2 {
             let startup = reader.u16()?;
             if startup >= functions.len() {
                 return Err("invalid startup function".into());
@@ -827,6 +867,63 @@ impl Package {
         } else {
             (None, Vec::new())
         };
+        if version >= 10 {
+            if reader.u16()? != functions.len() {
+                return Err("invalid async function metadata count".into());
+            }
+            for function in &mut functions {
+                function.captures = reader.u8()? as usize;
+                let flags = reader.u8()?;
+                if flags > 1 {
+                    return Err("invalid async function flags".into());
+                }
+                function.is_async = flags == 1;
+            }
+        }
+        if version >= 12 {
+            let description = hardware
+                .as_mut()
+                .ok_or("peripherals require hardware metadata")?;
+            peripherals::read(&mut reader, description)?;
+            description.validate(widgets.len(), functions.len())?;
+            let mut callbacks = std::collections::BTreeSet::new();
+            for irq in &description.interrupts {
+                let id = irq.function;
+                if !callbacks.insert(id)
+                    || startup == Some(id)
+                    || events.contains(&Some(id))
+                    || bindings.iter().any(|binding| binding.function == id)
+                    || callables.as_ref().is_some_and(|table| table[id].is_some())
+                    || on_data
+                        .as_ref()
+                        .is_some_and(|table| table.contains(&Some(id)))
+                    || description
+                        .uarts
+                        .iter()
+                        .any(|uart| uart.on_readable == Some(id))
+                    || functions[id].is_async
+                    || functions[id].captures != 0
+                {
+                    return Err("GPIO interrupt function cannot be shared, async, or capture runtime locals".into());
+                }
+            }
+        } else if native_imports
+            .iter()
+            .any(|import| matches!(import, native::Import::Peripheral(_)))
+        {
+            return Err("peripheral native imports require UVM12".into());
+        }
+        for (id, function) in functions.iter_mut().enumerate() {
+            function.arity = callables
+                .as_deref()
+                .and_then(|v| v.get(id))
+                .copied()
+                .flatten()
+                .unwrap_or(0);
+            if function.captures > function.arity {
+                return Err("invalid closure capture count".into());
+            }
+        }
         if reader.position != length {
             return Err("trailing payload bytes".into());
         }
@@ -865,6 +962,35 @@ impl Package {
         if version >= 9 {
             verify_binding_calls(&functions, &bindings)?;
         }
+        for binding in &bindings {
+            if functions[binding.function].is_async {
+                return Err("reactive bindings cannot be async".into());
+            }
+        }
+        for function in &functions {
+            for instruction in &function.code {
+                match instruction.opcode {
+                    33 if functions[instruction.b].is_async
+                        || functions[instruction.b].captures != 0 =>
+                    {
+                        return Err(
+                            "ordinary CALL requires a synchronous function without captures".into(),
+                        )
+                    }
+                    41 if !functions[instruction.b].is_async
+                        || functions[instruction.b].captures != 0 =>
+                    {
+                        return Err("ASYNC_CALL requires an async function without captures".into())
+                    }
+                    36 if arguments(instruction.c, function.registers).unwrap().len()
+                        != functions[instruction.b].captures =>
+                    {
+                        return Err("closure capture count mismatch".into())
+                    }
+                    _ => {}
+                }
+            }
+        }
         Ok(Self {
             constants,
             states,
@@ -888,7 +1014,7 @@ fn verify_binding(function: &Function) -> Result<()> {
     if function
         .code
         .iter()
-        .any(|instruction| matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34 | 35))
+        .any(|instruction| matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54))
     {
         return Err("binding functions cannot STORE_STATE or use native instructions".into());
     }
@@ -994,7 +1120,9 @@ fn prepare_handlers(function: &mut Function) -> Result<()> {
 
 fn writes(instruction: &Instruction) -> Option<usize> {
     match instruction.opcode {
-        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=35 => Some(instruction.a),
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=54 => {
+            Some(instruction.a)
+        }
         _ => None,
     }
 }
@@ -1004,6 +1132,11 @@ fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
         2 | 15 | 16 | 18 | 19 | 22 | 27 | 28 => [Some(instruction.a), None],
         3 | 12 | 13 | 17 | 23..=26 | 30 | 32 => [Some(instruction.b), None],
         4..=11 | 31 => [Some(instruction.b), Some(instruction.c)],
+        37 if instruction.b == 65535 => [None, None],
+        37 | 38 | 40 | 42..=45 | 50..=52 => [Some(instruction.b), None],
+        39 => [Some(instruction.a), Some(instruction.b)],
+        46 => [Some(instruction.b), Some(instruction.c & 65535)],
+        47 => [Some(instruction.a), None],
         _ => [None, None],
     }
 }
@@ -1019,7 +1152,7 @@ fn successors(function: &Function, pc: usize) -> [Option<usize>; 2] {
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
             None,
         ],
-        33 => [
+        33 | 40 | 42 | 43 => [
             Some(pc + 1),
             function.handler_at[pc].map(|id| function.handlers[id].catch_pc),
         ],
@@ -1115,6 +1248,61 @@ fn verify_function_full(
                             .is_some_and(|import| import.arity() == arguments.len())
                     })
             }
+            36 => {
+                version >= 10
+                    && a < function.registers
+                    && arguments(c, function.registers).is_some()
+                    && callables.get(b).is_some_and(Option::is_some)
+            }
+            37 => {
+                version >= 10
+                    && a < function.registers
+                    && (b == 65535 || b < function.registers)
+                    && c == 0
+            }
+            38..=39 | 43..=45 | 50 | 52 => {
+                version >= 10 && a < function.registers && b < function.registers && c == 0
+            }
+            40 => {
+                version >= 10
+                    && a < function.registers
+                    && b < function.registers
+                    && arguments(c, function.registers).is_some()
+            }
+            41 => {
+                version >= 10
+                    && a < function.registers
+                    && arguments(c, function.registers)
+                        .is_some_and(|args| callables.get(b).copied().flatten() == Some(args.len()))
+            }
+            42 => {
+                version >= 10
+                    && function.is_async
+                    && a < function.registers
+                    && b < function.registers
+                    && c == 0
+            }
+            46 => {
+                version >= 10
+                    && a < function.registers
+                    && b < function.registers
+                    && (c & 65535) < function.registers
+                    && (c >> 16) <= 1
+            }
+            47..=49 => version >= 10 && a < function.registers && b == 0 && c == 0,
+            51 => version >= 10 && a < function.registers && b < function.registers && c <= 11,
+            53 => {
+                version >= 10
+                    && a < function.registers
+                    && b == 0
+                    && arguments(c, function.registers).is_some_and(|v| (1..=7).contains(&v.len()))
+            }
+            54 => {
+                version >= 11
+                    && a < function.registers
+                    && arguments(c, function.registers)
+                        .is_some_and(|v| valid_buffer_operation(b, v.len()))
+            }
             _ => false,
         };
         if !valid {
@@ -1153,7 +1341,8 @@ fn verify_function_full(
             }
             // CALL may throw before writing its destination. Only the catch
             // register is definitely initialized on that exceptional edge.
-            let edge_output = if function.code[pc].opcode == 33 && edge == 1 {
+            let edge_output = if matches!(function.code[pc].opcode, 33 | 40 | 42 | 43) && edge == 1
+            {
                 let mut exceptional = inputs[pc].unwrap();
                 let handler = function.handler_at[pc].unwrap();
                 let register = function.handlers[handler].register;
@@ -1180,7 +1369,7 @@ fn verify_function_full(
     for (pc, input) in inputs.iter().enumerate() {
         if let Some(input) = input {
             let instruction = &function.code[pc];
-            let call_arguments = if matches!(instruction.opcode, 33 | 35) {
+            let call_arguments = if matches!(instruction.opcode, 33 | 35 | 36 | 40 | 41 | 53 | 54) {
                 arguments(instruction.c, function.registers).unwrap()
             } else {
                 0..0
@@ -1226,11 +1415,14 @@ struct SerialState {
 #[derive(Default)]
 struct NativeState {
     system: system::SystemState,
+    asynchronous: async_state::Scheduler,
+    buffers: buffers::Registry,
     platform: Option<platform::SharedHardware>,
     gpio_pins: Vec<u16>,
     external_states: native::ExternalState,
     gpio_values: Vec<bool>,
     gpio_handles: Vec<Rc<native::GpioHandle>>,
+    peripherals: peripherals::State,
     logs: Vec<String>,
     log_levels: Vec<&'static str>,
     log_bytes: usize,
@@ -1238,6 +1430,12 @@ struct NativeState {
     serial_ports: Vec<u8>,
     serial_tx_bytes: usize,
     serial_data: Option<Rc<[u8]>>,
+}
+
+impl NativeState {
+    fn retained_storage_bytes(&self) -> usize {
+        self.asynchronous.storage_bytes() + self.buffers.storage_bytes()
+    }
 }
 
 fn register(registers: &[Option<Value>], id: usize) -> Result<&Value> {
@@ -1287,7 +1485,7 @@ impl Failure {
         let (kind, name, mut message) = match failure.error {
             ExecutionError::Trap(message) => ("runtime", "RuntimeError", message),
             ExecutionError::Thrown(Value::Error(error)) => {
-                ("exception", "Error", error.message.clone())
+                ("exception", error.name, error.message.clone())
             }
             ExecutionError::Thrown(value) => ("exception", "ThrownValue", value.display()),
         };
@@ -1506,6 +1704,60 @@ impl Runtime {
         false
     }
 
+    /// Run ready timer callbacks and promise continuations on the VM owner thread.
+    pub fn poll_events(&mut self) -> bool {
+        if self.poll_system() {
+            return true;
+        }
+        if self.disposed || self.faulted {
+            return false;
+        }
+        if self.poll_gpio() {
+            return true;
+        }
+        if !self.native.asynchronous.ready() {
+            if let Some(value) = self.native.asynchronous.rejected() {
+                self.clear_command();
+                self.fail(Failure::execution(
+                    ExecutionFailure {
+                        error: ExecutionError::Thrown(value),
+                        function: "<promise>".into(),
+                        pc: 0,
+                    },
+                    "async",
+                ));
+                return true;
+            }
+            return false;
+        }
+        self.clear_command();
+        let mut changed = vec![0; self.states.len().div_ceil(64)];
+        let result = execution::poll(
+            &self.package,
+            &mut self.states,
+            &mut changed,
+            self.budget,
+            &mut self.metrics,
+            &mut self.live_strings,
+            &mut self.native,
+            self.compiled.as_ref(),
+        );
+        if let Err(error) = result {
+            self.fail(Failure::execution(error, "async"));
+        } else if let Err(error) = self.flush(Some(&changed)) {
+            self.fail(Failure::execution(error, "binding"));
+        } else if let Err(error) = self.commit_platform_serial() {
+            self.platform_failure(error, "async");
+        }
+        true
+    }
+    /// An unresolved promise alone does not keep a host alive.
+    pub fn has_pending_events(&self) -> bool {
+        !self.disposed
+            && !self.faulted
+            && (self.native.asynchronous.pending() || self.native.peripherals.pending())
+    }
+
     pub fn is_faulted(&self) -> bool {
         self.faulted
     }
@@ -1635,6 +1887,7 @@ impl Runtime {
             self.native.gpio_values = hardware.gpios.iter().map(|gpio| gpio.initial).collect();
             self.native.gpio_pins = hardware.gpios.iter().map(|gpio| gpio.pin as u16).collect();
             self.native.gpio_handles = native::gpio_handles(hardware);
+            self.native.peripherals = peripherals::State::configure(hardware);
             self.native.serial = hardware
                 .uarts
                 .iter()
@@ -1647,6 +1900,19 @@ impl Runtime {
                 if let Err(error) = configured {
                     self.platform_failure(error, "startup");
                     return;
+                }
+                self.native.peripherals.physical_events();
+                for irq in &hardware.interrupts {
+                    let level = platform
+                        .borrow_mut()
+                        .gpio_read(hardware.gpios[irq.gpio].pin as u16);
+                    match level {
+                        Ok(level) => self.native.gpio_values[irq.gpio] = level,
+                        Err(error) => {
+                            self.platform_failure(error, "startup");
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1840,7 +2106,22 @@ impl Runtime {
             .iter()
             .position(|gpio| gpio.pin == pin && gpio.direction == 0)
             .ok_or("pin is not a declared input GPIO")?;
+        let old = self.native.gpio_values[id];
         self.native.gpio_values[id] = value;
+        let timestamp_us = self.native.monotonic_us()? as u64;
+        if let Err(error) = self.native.peripherals.enqueue(
+            id,
+            old,
+            peripherals::GpioEvent {
+                pin: pin as u16,
+                level: value,
+                timestamp_us,
+            },
+        ) {
+            self.platform_failure(error, "gpio");
+            return Ok(());
+        }
+        self.deliver_gpio();
         Ok(())
     }
 
@@ -2063,6 +2344,7 @@ impl Runtime {
         } else {
             output.push_str("null");
         }
+        self.native.peripherals.json(&mut output);
         output.push_str(",\"assets\":");
         self.package.assets.json(&mut output);
         output.push('}');
@@ -2132,6 +2414,19 @@ impl Runtime {
                         Err(_) => Err("invalid GPIO pin".into()),
                     }
                 }
+                ("adc" | "pcnt" | "wire", Some(pin), Some(value))
+                    if pin.bytes().all(|b| b.is_ascii_digit())
+                        && value.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    match (pin.parse::<usize>(), value.parse::<usize>()) {
+                        (Ok(pin), Ok(value)) => self.peripheral_command(verb, pin, Some(value)),
+                        _ => Err("invalid peripheral value".into()),
+                    }
+                }
+                ("unwire", Some(pin), None) => match pin.parse::<usize>() {
+                    Ok(pin) => self.peripheral_command(verb, pin, None),
+                    _ => Err("invalid peripheral pin".into()),
+                },
                 ("serial", Some(port), Some(hex))
                     if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
                 {

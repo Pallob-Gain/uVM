@@ -86,6 +86,9 @@ pub struct Block {
 pub struct Function {
     pub name: String,
     pub registers: usize,
+    pub arity: usize,
+    pub captures: usize,
+    pub is_async: bool,
     pub blocks: Vec<Block>,
 }
 
@@ -161,7 +164,7 @@ impl Program {
                             arguments: c,
                         }
                     }
-                    0..=35 => Operation::Value { opcode, a, b, c },
+                    0..=54 => Operation::Value { opcode, a, b, c },
                     _ => return Err(format!("unsupported AOT opcode {opcode}")),
                 };
                 let catch = match function.handler_at[pc] {
@@ -191,6 +194,9 @@ impl Program {
             functions.push(Function {
                 name: function.name.clone(),
                 registers: function.registers,
+                arity: function.arity,
+                captures: function.captures,
+                is_async: function.is_async,
                 blocks,
             });
         }
@@ -219,6 +225,12 @@ impl Program {
         for function in &self.functions {
             if function.registers == 0 || function.registers > 256 {
                 return Err("invalid AOT function register count".into());
+            }
+            if function.arity > uvm_runtime::MAX_CALL_ARGUMENTS
+                || function.arity > function.registers
+                || function.captures > function.arity
+            {
+                return Err("invalid AOT function parameter metadata".into());
             }
             if function.blocks.is_empty() || function.blocks.len() > 65536 {
                 return Err("invalid AOT function instruction count".into());
@@ -249,14 +261,16 @@ impl Program {
                 }
                 match block.operation {
                     Operation::Value { opcode, a, b, c } => {
-                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=35) {
+                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=54) {
                             return Err("unsupported AOT value operation".into());
                         }
                         register(a)?;
                         if b > u16::MAX as usize || c > u32::MAX as usize {
                             return Err("invalid AOT instruction operand".into());
                         }
-                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32) {
+                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32 | 37..=40 | 42..=46 | 50..=52)
+                            && !(opcode == 37 && b == u16::MAX as usize)
+                        {
                             register(b)?;
                         }
                         if matches!(opcode, 4..=11 | 31) {
@@ -265,8 +279,52 @@ impl Program {
                         if opcode == 32 && c > 1 {
                             return Err("invalid AOT buffer text encoding".into());
                         }
-                        if opcode == 35 {
-                            argument_window(c, function.registers)?;
+                        if matches!(opcode, 35 | 40 | 53) {
+                            let count = argument_window(c, function.registers)?;
+                            if opcode == 53 && !(1..=7).contains(&count) {
+                                return Err("invalid AOT Date.UTC argument count".into());
+                            }
+                        }
+                        if matches!(opcode, 36 | 41) {
+                            let callee = self.functions.get(b).ok_or("invalid AOT call target")?;
+                            let count = argument_window(c, function.registers)?;
+                            if opcode == 36 && count != callee.captures {
+                                return Err("AOT closure capture count mismatch".into());
+                            }
+                            if opcode == 41
+                                && (!callee.is_async
+                                    || callee.captures != 0
+                                    || count != callee.arity)
+                            {
+                                return Err("invalid AOT async call target or arguments".into());
+                            }
+                        }
+                        if opcode == 42 && !function.is_async {
+                            return Err("AOT await requires an async function".into());
+                        }
+                        if matches!(opcode, 37..=39 | 42..=45 | 50 | 52) && c != 0 {
+                            return Err("invalid AOT reserved operand".into());
+                        }
+                        if matches!(opcode, 47..=49) && (b != 0 || c != 0) {
+                            return Err("invalid AOT reserved operand".into());
+                        }
+                        if opcode == 46 {
+                            register(c & 0xffff)?;
+                            if c >> 16 > 1 {
+                                return Err("invalid AOT timer mode".into());
+                            }
+                        }
+                        if opcode == 51 && c > 11 {
+                            return Err("invalid AOT Date accessor".into());
+                        }
+                        if opcode == 53 && b != 0 {
+                            return Err("invalid AOT reserved operand".into());
+                        }
+                        if opcode == 54 {
+                            let count = argument_window(c, function.registers)?;
+                            if !uvm_runtime::valid_buffer_operation(b, count) {
+                                return Err("invalid AOT buffer operation or argument count".into());
+                            }
                         }
                     }
                     Operation::Jump {
@@ -292,8 +350,8 @@ impl Program {
                             .ok_or("invalid AOT call target")?;
                         register(destination)?;
                         let count = argument_window(arguments, function.registers)?;
-                        if count > callee.registers {
-                            return Err("AOT arguments exceed callee registers".into());
+                        if callee.is_async || callee.captures != 0 || count != callee.arity {
+                            return Err("invalid AOT call target or arguments".into());
                         }
                     }
                 }
@@ -317,7 +375,14 @@ impl Program {
                         successors[0] = Some(pc + 1);
                         if let Operation::Branch { when_false, .. } = operation {
                             successors[1] = Some(when_false);
-                        } else if matches!(operation, Operation::Call { .. }) {
+                        } else if matches!(
+                            operation,
+                            Operation::Call { .. }
+                                | Operation::Value {
+                                    opcode: 40..=43,
+                                    ..
+                                }
+                        ) {
                             successors[1] = block.catch.map(|catch| catch.block);
                         }
                     }

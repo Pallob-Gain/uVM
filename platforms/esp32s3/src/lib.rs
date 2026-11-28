@@ -10,7 +10,7 @@ use std::{
 };
 use uvm_lvgl::{PixelFormat, Renderer};
 use uvm_runtime::{
-    platform::{Connection, HardwareDescription, PlatformHardware},
+    platform::{Connection, GpioEvent, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 mod application {
@@ -23,6 +23,19 @@ extern "C" {
     fn uvm_gpio_read(pin: u32) -> i32;
     fn uvm_gpio_write(pin: u32, value: u32) -> i32;
     fn uvm_gpio_close(pin: u32);
+    fn uvm_gpio_interrupt_open(pin: u32, edge: u32) -> i32;
+    fn uvm_gpio_interrupt_next(pin: *mut u32, level: *mut u32, timestamp_us: *mut u64) -> i32;
+    fn uvm_adc_open(id: u32, pin: u32, attenuation: u32) -> i32;
+    fn uvm_adc_read(id: u32, raw: *mut u32) -> i32;
+    fn uvm_ledc_open(id: u32, pin: u32, channel: u32, frequency: u32, bits: u32, duty: f64) -> i32;
+    fn uvm_mcpwm_open(id: u32, pin: u32, group: u32, frequency: u32, duty: f64) -> i32;
+    fn uvm_pwm_set_duty(id: u32, duty: f64) -> i32;
+    fn uvm_pcnt_open(id: u32, pin: u32, edge: u32, glitch_ns: u32) -> i32;
+    fn uvm_pcnt_read(id: u32, count: *mut i32) -> i32;
+    fn uvm_pcnt_clear(id: u32) -> i32;
+    fn uvm_rmt_open(id: u32, pin: u32, resolution_hz: u32) -> i32;
+    fn uvm_rmt_transmit(id: u32, bytes: *const u8, length: u32) -> i32;
+    fn uvm_peripherals_close_all();
     fn uvm_uart_open(
         port: u32,
         tx: u32,
@@ -53,6 +66,8 @@ extern "C" {
     fn uvm_asset_read(offset: u32, bytes: *mut u8, len: u32) -> i32;
     fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
     fn uvm_scheduler_yield();
+    fn uvm_wall_time_ms() -> f64;
+    fn uvm_monotonic_us() -> f64;
     fn uvm_watchdog_start(timeout_ms: u32) -> i32;
     fn uvm_watchdog_feed() -> i32;
     fn uvm_watchdog_stop() -> i32;
@@ -146,6 +161,12 @@ fn drain_tx(device: &mut Device) -> Result<(), String> {
 }
 struct Hardware(Rc<RefCell<Device>>, ExecutionControl, Rc<RefCell<Console>>);
 impl PlatformHardware for Hardware {
+    fn wall_time_ms(&mut self) -> Result<f64, String> {
+        Ok(unsafe { uvm_wall_time_ms() })
+    }
+    fn monotonic_us(&mut self) -> Result<f64, String> {
+        Ok(unsafe { uvm_monotonic_us() })
+    }
     fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String> {
         self.shutdown();
         if hardware.target != "uvm-esp32s3-reference" || hardware.chip != "esp32s3" {
@@ -165,6 +186,52 @@ impl PlatformHardware for Hardware {
                 "GPIO configure",
             )?;
             device.gpios.push(gpio.pin as u16);
+        }
+        for (id, peripheral) in hardware.peripherals.iter().enumerate() {
+            let pin = peripheral.pin as u32;
+            let id = id as u32;
+            let code = unsafe {
+                match peripheral.kind {
+                    0 => uvm_adc_open(id, pin, peripheral.attenuation.into()),
+                    1 => uvm_ledc_open(
+                        id,
+                        pin,
+                        peripheral.channel.into(),
+                        peripheral.frequency as u32,
+                        peripheral.resolution.into(),
+                        peripheral.initial_duty,
+                    ),
+                    2 => uvm_pcnt_open(
+                        id,
+                        pin,
+                        peripheral.resolution.into(),
+                        peripheral.filter_ns as u32,
+                    ),
+                    3 => uvm_mcpwm_open(
+                        id,
+                        pin,
+                        peripheral.channel.into(),
+                        peripheral.frequency as u32,
+                        peripheral.initial_duty,
+                    ),
+                    4 => uvm_rmt_open(id, pin, peripheral.frequency as u32),
+                    _ => return Err("Unsupported physical peripheral".into()),
+                }
+            };
+            if let Err(error) = checked(code, "Peripheral configure") {
+                unsafe { uvm_peripherals_close_all() };
+                return Err(error);
+            }
+        }
+        for interrupt in &hardware.interrupts {
+            let gpio = hardware
+                .gpios
+                .get(interrupt.gpio)
+                .ok_or("Missing interrupt GPIO")?;
+            checked(
+                unsafe { uvm_gpio_interrupt_open(gpio.pin as u32, interrupt.edge.into()) },
+                "GPIO interrupt configure",
+            )?;
         }
         for port in &hardware.uarts {
             checked(
@@ -234,6 +301,60 @@ impl PlatformHardware for Hardware {
             "GPIO write",
         )
     }
+    fn poll_gpio_events(&mut self) -> Result<Vec<GpioEvent>, String> {
+        let mut events = Vec::new();
+        for _ in 0..64 {
+            let (mut pin, mut level, mut timestamp_us) = (0, 0, 0);
+            match unsafe { uvm_gpio_interrupt_next(&mut pin, &mut level, &mut timestamp_us) } {
+                0 => break,
+                1 => events.push(GpioEvent {
+                    pin: pin as u16,
+                    level: level != 0,
+                    timestamp_us,
+                }),
+                _ => {
+                    return Err(
+                        "Physical GPIO interrupt queue overflow (64 events); reset required".into(),
+                    )
+                }
+            }
+        }
+        Ok(events)
+    }
+    fn adc_read(&mut self, resource: u16) -> Result<u16, String> {
+        let mut value = 0;
+        checked(
+            unsafe { uvm_adc_read(resource.into(), &mut value) },
+            "ADC read",
+        )?;
+        if value > 4095 {
+            return Err("Physical ADC result exceeds 12 bits".into());
+        }
+        Ok(value as u16)
+    }
+    fn pwm_duty(&mut self, resource: u16, duty: f64) -> Result<(), String> {
+        checked(
+            unsafe { uvm_pwm_set_duty(resource.into(), duty) },
+            "PWM duty",
+        )
+    }
+    fn pcnt_read(&mut self, resource: u16) -> Result<i32, String> {
+        let mut value = 0;
+        checked(
+            unsafe { uvm_pcnt_read(resource.into(), &mut value) },
+            "PCNT read (limit 32767; clear before overflow)",
+        )?;
+        Ok(value)
+    }
+    fn pcnt_clear(&mut self, resource: u16) -> Result<(), String> {
+        checked(unsafe { uvm_pcnt_clear(resource.into()) }, "PCNT clear")
+    }
+    fn rmt_transmit(&mut self, resource: u16, bytes: &[u8]) -> Result<(), String> {
+        checked(
+            unsafe { uvm_rmt_transmit(resource.into(), bytes.as_ptr(), bytes.len() as u32) },
+            "RMT transmit",
+        )
+    }
     fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String> {
         let mut device = self.0.borrow_mut();
         if !device.ports.contains(&port) {
@@ -267,6 +388,7 @@ impl PlatformHardware for Hardware {
         }
         let mut device = self.0.borrow_mut();
         unsafe {
+            uvm_peripherals_close_all();
             uvm_display_close();
         }
         device.display = None;
@@ -473,6 +595,14 @@ fn run() -> Result<(), String> {
     }
     let mut bytes = [0u8; 256];
     loop {
+        if runtime.poll_events() {
+            let snapshot = runtime.snapshot_json()?;
+            if let Err(error) = refresh(&runtime, &device, &mut renderer, &snapshot) {
+                println!("console.error: Renderer failure: {error}");
+                runtime.command("dispose");
+                renderer = None;
+            }
+        }
         let transmitted = drain_tx(&mut device.borrow_mut());
         if let Err(error) = transmitted {
             println!("console.error: {error}");

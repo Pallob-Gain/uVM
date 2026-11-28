@@ -153,8 +153,7 @@ test('UART registration rejects dynamic subscription, duplicate aliases and unsu
 	for (const [source, message] of [
 		[`${prelude} const alias=serial; serial.onReadable(()=>{}); alias.onReadable(()=>{});`, /one onReadable/],
 		[`${prelude} if(true){serial.onReadable(()=>{});}`, /entry top level/],
-		[`${prelude} serial.onReadable(async()=>{});`, /synchronous arrow/],
-		[`${prelude} function callback(){} serial.onReadable(callback);`, /synchronous arrow/],
+		[`${prelude} function callback(){} serial.onReadable(callback);`, /arrow function/],
 		[`${prelude} let shared=1; serial.onReadable(()=>serial.write(shared));`, /capture startup local/],
 		[`${prelude} const shared=serial.read(); serial.onReadable(()=>{if(shared!==null)serial.write(shared);});`, /capture startup local/],
 		[`${prelude} serial.onReadable(()=>serial.onReadable(()=>{}));`, /entry top level/],

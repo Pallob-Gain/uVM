@@ -6,6 +6,8 @@ use super::*;
 
 fn desktop(display: bool) -> Hardware {
     Hardware {
+        peripherals: Vec::new(),
+        interrupts: Vec::new(),
         target: "desktop".into(),
         chip: "desktop".into(),
         revision: "1".into(),

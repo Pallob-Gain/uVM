@@ -258,13 +258,14 @@ fn run(
             ) {
                 break;
             }
-        } else if runtime.poll_system()
+        }
+        if runtime.poll_events()
             && !reply(
                 &shared,
                 &send,
                 Reply {
                     generation,
-                    command: "watchdog".into(),
+                    command: "events".into(),
                     result: runtime.snapshot_json(),
                 },
             )

@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "peripherals.rs"]
+mod peripherals;
+
 struct SerialRow {
     config: SerialConfig,
     pins: (u8, u8),
@@ -451,6 +454,17 @@ impl Simulator {
             ));
         }
         if self.smoke_phase == 0 {
+            let declarations = self.session.snapshot["application"]["peripherals"].as_array();
+            if ["adc", "pcnt", "rmt"].iter().all(|kind| {
+                declarations.is_some_and(|items| items.iter().any(|p| p["kind"] == *kind))
+            }) && self.session.snapshot["gpio"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|p| p["direction"] == "input"))
+            {
+                self.smoke_action = "peripherals".into();
+                self.smoke_phase = 1;
+                return Ok(None);
+            }
             if !self.serial.is_empty() {
                 let mut ready = true;
                 for row in self.serial.values() {
@@ -482,6 +496,52 @@ impl Simulator {
                 self.smoke_action = "mount".into();
             }
             self.smoke_phase = 1;
+            return Ok(None);
+        }
+        if self.smoke_action == "peripherals" {
+            let values = self.session.snapshot["peripherals"]
+                .as_array()
+                .ok_or("Missing peripheral snapshot")?;
+            let find = |kind: &str| {
+                values
+                    .iter()
+                    .find(|p| p["kind"] == kind)
+                    .ok_or_else(|| format!("Missing {kind} snapshot"))
+            };
+            match self.smoke_phase {
+                1 if find("adc")?["raw"] != 2048 => {
+                    return Err("GTK ADC input was not applied".into());
+                }
+                2 if find("pcnt")?["count"] != 5 => {
+                    return Err("GTK pulse injection was not applied".into());
+                }
+                3 if !self.session.snapshot["wires"]
+                    .as_array()
+                    .is_some_and(|wires| !wires.is_empty()) =>
+                {
+                    return Err("GTK RMT loopback was not connected".into());
+                }
+                4 => {
+                    if find("rmt")?["transmissions"].as_u64().unwrap_or(0) == 0 {
+                        return Ok(None);
+                    }
+                    if find("pcnt")?["count"].as_i64().unwrap_or(0) <= 0 {
+                        return Err("RMT loopback did not reach the pulse counter".into());
+                    }
+                }
+                5 => {
+                    for key in ["states", "widgets", "gpio", "peripherals", "wires"] {
+                        if self.session.snapshot[key] != self.smoke_initial[key] {
+                            return Err(format!("GTK reset did not restore {key}"));
+                        }
+                    }
+                    return Ok(Some(
+                        json!({"ok":true,"host":"rust-gtk4","renderer":"lvgl-9.2.2","action":"peripherals","resetVerified":true,"gtkSignalsVerified":true,"peripheralControlsVerified":true,"logicalDisplay":null}),
+                    ));
+                }
+                _ => {}
+            }
+            self.smoke_phase += 1;
             return Ok(None);
         }
         if self.smoke_phase == 1 {
@@ -583,6 +643,7 @@ struct Widgets {
     preset: gtk::ComboBoxText,
     runtime: gtk::Label,
     pins: Vec<PinWidget>,
+    peripherals: peripherals::Panel,
     serial: Vec<SerialWidget>,
     discover: gtk::Button,
     console: gtk::TextView,
@@ -631,7 +692,7 @@ fn wiring_summary(application: &Value) -> String {
         application["chip"].as_str().unwrap_or("unknown"),
         application["revision"].as_str().unwrap_or("unknown")
     );
-    for section in ["buses", "display"] {
+    for section in ["buses", "display", "peripherals", "interrupts"] {
         text.push_str(&format!(
             "\n{}\n{}\n",
             section,
@@ -1025,6 +1086,11 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         gpio_box.append(&note("No GPIO resources declared."));
     }
     notebook.append_page(&scroll(&gpio_box), Some(&gtk::Label::new(Some("GPIO"))));
+    let peripherals = peripherals::Panel::new(&application, model);
+    notebook.append_page(
+        &scroll(&peripherals.content),
+        Some(&gtk::Label::new(Some("Peripherals"))),
+    );
     let wiring = padded_box();
     let wiring_text = label(&wiring_summary(&application));
     wiring_text.set_wrap(true);
@@ -1184,6 +1250,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         preset,
         runtime,
         pins,
+        peripherals,
         serial: serial_widgets,
         discover,
         console,
@@ -1218,6 +1285,26 @@ impl Widgets {
             }
             if state.frames < 3 {
                 Action::Wait
+            } else if mode == "async" {
+                if state.session.is_faulted() {
+                    return Err(format!(
+                        "Async application faulted: {}",
+                        state.session.snapshot["failure"]
+                    ));
+                }
+                if state.session.is_busy()
+                    || !state
+                        .session
+                        .logs
+                        .iter()
+                        .any(|entry| entry.text == "Async cleanup complete")
+                {
+                    Action::Wait
+                } else if phase.get() == 0 {
+                    Action::Reset
+                } else {
+                    Action::Done
+                }
             } else if mode == "stop" {
                 match phase.get() {
                     0 | 2 => {
@@ -1273,7 +1360,7 @@ impl Widgets {
             Action::Done => Ok(Some(
                 json!({"ok":true,"host":"rust-gtk4","executionWorker":true,
                 "gtkSignalsVerified":true,"resetVerified":true,"cancellationVerified":mode=="stop",
-                "watchdogTimeoutVerified":mode=="watchdog"}),
+                "watchdogTimeoutVerified":mode=="watchdog", "asyncTimersVerified":mode=="async"}),
             )),
         }
     }
@@ -1315,6 +1402,23 @@ impl Widgets {
                 .map(|rect| rect.center());
             (state.smoke_phase, state.smoke_action.clone(), point)
         };
+        if action == "peripherals" {
+            if phase != before {
+                if phase <= 3 {
+                    self.peripherals.smoke_action(phase)?;
+                } else if phase == 4 {
+                    self.pins
+                        .iter()
+                        .find(|pin| pin.input)
+                        .ok_or("Missing GPIO input control")?
+                        .button
+                        .emit_clicked();
+                } else if phase == 5 {
+                    self.reset.emit_clicked();
+                }
+            }
+            return Ok(());
+        }
         // Emit native GObject signals outside any controller borrow. This runs
         // precisely the callbacks used by the interactive GTK controls.
         if before == 0 && phase == 1 {
@@ -1461,6 +1565,8 @@ impl Widgets {
             self.preset.set_active_id(Some("custom"));
         }
         self.runtime.set_text(&runtime);
+        let peripheral_snapshot = model.borrow().session.snapshot.clone();
+        self.peripherals.refresh(&peripheral_snapshot, healthy);
         for (widget, value) in self.pins.iter().zip(pins) {
             widget.button.set_sensitive(healthy && widget.input);
             for class in ["pin-high", "pin-low", "pin-off"] {
@@ -1563,12 +1669,12 @@ fn capture_window(
 
 pub fn run(options: Options) -> Result<(), String> {
     let execution_smoke = std::env::var("UVM_SIMULATOR_SMOKE_EXECUTION").ok();
-    if execution_smoke
-        .as_ref()
-        .is_some_and(|mode| !options.smoke || !matches!(mode.as_str(), "stop" | "watchdog"))
-    {
+    if execution_smoke.as_ref().is_some_and(|mode| {
+        !options.smoke || !matches!(mode.as_str(), "stop" | "watchdog" | "async")
+    }) {
         return Err(
-            "UVM_SIMULATOR_SMOKE_EXECUTION requires --smoke-test and stop or watchdog".into(),
+            "UVM_SIMULATOR_SMOKE_EXECUTION requires --smoke-test and stop, watchdog or async"
+                .into(),
         );
     }
     let screenshot = std::env::var_os("UVM_SIMULATOR_SCREENSHOT").map(PathBuf::from);

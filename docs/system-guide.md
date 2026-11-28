@@ -24,9 +24,9 @@ wdt.stop();
 
 ## Optional yielding
 
-`scheduler.yield()` gives the host/platform scheduler an opportunity to run, then resumes the same function with its local values and pending exception/finally state intact. It does not change the instruction budget or feed a watchdog. No `async`, `await`, Promise, generator, or source-code evaluation is introduced.
+`scheduler.yield()` gives the host/platform scheduler an opportunity to run, then resumes the same function with its local values and pending exception/finally state intact. It does not change the instruction budget or feed a watchdog. It is synchronous. For application-level suspension, use the separately implemented [async/await and timer APIs](async-guide.md).
 
-The native simulator keeps GTK work on its main thread and application execution on a separate worker. Host interaction and cancellation therefore do not rely on the application voluntarily yielding. On ESP32-S3, the platform yields to FreeRTOS. Runtime callbacks are still serialized: a yield does not recursively enter another application callback. Long-running application code must eventually return for queued application events to execute.
+The native simulator keeps GTK work on its main thread and application execution on a separate worker. Host interaction and cancellation therefore do not rely on the application voluntarily yielding. On ESP32-S3, the platform yields to FreeRTOS. Runtime callbacks are serialized: a synchronous yield does not recursively enter another application callback. Long-running application code must return or suspend at `await` for queued application events to execute.
 
 Without a watchdog or explicit budget, an infinite application loop may run until the host cancels it or the device is reset. Keeping the simulator responsive does not make an infinite loop complete.
 
@@ -44,7 +44,7 @@ The ESP32-S3 firmware retains ESP-IDF's automatic task-watchdog monitoring at bo
 
 `timeoutMs` must be a finite whole number from 1 through 1,073,741,823, matching the ESP32-S3 watchdog timer range. The options object may be written inline with supported scalar expressions, or supplied as inert static configuration. Spreads, computed properties, getters, and extra fields are rejected. Inline field expressions execute once, when the call executes.
 
-Only one application watchdog can be active in a runtime. Starting a second one while the first is active is a fatal runtime error. A stopped handle is invalid, including after another watchdog starts: feeding or stopping that stale identity also fails. Handles can pass through supported helper parameters/returns, but cannot be forged, stored in scalar state, or captured from dynamically initialized startup locals into callbacks. Start and use the handle in the same startup computation, callback, or helper call chain. `watchdog.feed(handle)` and `watchdog.stop(handle)` are equivalent explicit-handle forms of the methods.
+Only one application watchdog can be active in a runtime. Starting a second one while the first is active is a fatal runtime error. A stopped handle is invalid, including after another watchdog starts: feeding or stopping that stale identity also fails. Handles can pass through supported helper parameters/returns and be retained by supported UVM10 lexical closures, but cannot be forged or stored in scalar state. Static UI/UART callback roots retain their startup-local capture restrictions. `watchdog.feed(handle)` and `watchdog.stop(handle)` are equivalent explicit-handle forms of the methods.
 
 The watchdog remains armed after a callback returns unless the application stops it. Expiry does not depend on calling `scheduler.yield()`; a tight non-yielding loop must still be detected. Desktop hosts report a fatal `application watchdog timeout` and release runtime resources. A timeout bypasses application `catch` and `finally`, like other fatal runtime failures. On physical firmware, the ESP-IDF watchdog can trigger platform panic/reset independently of the VM, so application cleanup code is not guaranteed to execute.
 
@@ -58,4 +58,4 @@ Task-watchdog settings are shared across ESP-IDF subscribers. The platform manag
 
 The SDK defines the public module, nominal handle type, and option projection. The compiler uses generic trusted binding descriptors to project options to scalar native arguments and resolve exact handle methods. There is no compiler dispatch on watchdog API names. The scheduler wrapper is executable TypeScript source. The portable runtime owns application identity, lifecycle, cancellation, and fatal-error behavior; platform code performs the physical watchdog handover and scheduling operations.
 
-System calls are effects. Reactive bindings cannot call them directly or through helpers. Existing restrictions on general objects, closures, and dynamic function dispatch still apply.
+System calls are effects. Reactive bindings cannot call them directly or through helpers. `timer.getMicroseconds()` is a trusted clock binding; it returns monotonic microseconds for elapsed-time measurement. See [async, timers, and clocks](async-guide.md) for supported closures and the distinction between this clock and `Date.now()`. General runtime objects and arrays remain unsupported.

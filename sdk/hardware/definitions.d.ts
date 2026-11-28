@@ -12,6 +12,7 @@ declare module '@uvm/hardware/definitions' {
 		spiPorts: readonly number[];
 		i2cPorts: readonly number[];
 		uartPorts: readonly number[];
+		peripherals?: { adcPins: readonly number[]; ledcChannels: number; pcntUnits: number; mcpwmGroups: number; rmtTxChannels: number };
 	}
 	export interface BoardDefinition {
 		id: string;

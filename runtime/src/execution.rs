@@ -1,5 +1,5 @@
 // uVM shared interpreter/native execution services. Project license not selected.
-use super::aot::{CompiledProgram, Context, OK, THROWN, TRAP};
+use super::aot::{CompiledProgram, Context, OK, SUSPENDED, THROWN, TRAP};
 use super::*;
 
 struct SuspendedFrame {
@@ -29,6 +29,10 @@ pub(super) struct Machine<'a> {
     error: Option<ExecutionError>,
     failure_function: usize,
     failure_pc: usize,
+    resume: usize,
+    base_depth: usize,
+    compiled: Option<&'a CompiledProgram>,
+    completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
 }
 
 impl Machine<'_> {
@@ -62,7 +66,13 @@ impl Machine<'_> {
         let destination = self.registers.get_mut(id).ok_or("invalid register")?;
         let previous = destination.as_ref().map_or(0, Value::string_bytes);
         let next = self.register_strings - previous + value.string_bytes();
-        if *self.live_strings + self.suspended_strings + next > MAX_STRING_STORAGE_BYTES {
+        if next > self.register_strings
+            && *self.live_strings
+                + self.suspended_strings
+                + next
+                + self.native.retained_storage_bytes()
+                > MAX_STRING_STORAGE_BYTES
+        {
             return Err("live string storage exceeds 4 MiB".into());
         }
         self.register_strings = next;
@@ -115,7 +125,7 @@ impl Machine<'_> {
     }
 
     fn push_frame(&mut self, callee: usize, destination: usize, window: usize) -> Result<()> {
-        if self.suspended.len() + 1 >= MAX_CALL_DEPTH {
+        if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err("call stack depth exceeds 32 frames".into());
         }
         let range = arguments(window, self.registers.len()).ok_or("invalid call arguments")?;
@@ -127,8 +137,13 @@ impl Machine<'_> {
         for id in range.clone() {
             argument_strings += register(&self.registers, id)?.string_bytes();
         }
-        if *self.live_strings + self.suspended_strings + self.register_strings + argument_strings
-            > MAX_STRING_STORAGE_BYTES
+        if argument_strings > 0
+            && *self.live_strings
+                + self.suspended_strings
+                + self.register_strings
+                + argument_strings
+                + self.native.retained_storage_bytes()
+                > MAX_STRING_STORAGE_BYTES
         {
             return Err("live string storage exceeds 4 MiB".into());
         }
@@ -146,6 +161,7 @@ impl Machine<'_> {
         self.register_strings = argument_strings;
         self.function_id = callee;
         self.returned = None;
+        self.resume = 0;
         Ok(())
     }
 
@@ -178,10 +194,40 @@ impl Machine<'_> {
     // The interpreter chooses the same specializations in its dispatch loop.
     #[inline]
     pub(super) fn perform<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        if OPCODE == 54 {
+            return match self.buffer_operation(a, b, c) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
+        if OPCODE >= 36 {
+            return self.async_operation::<OPCODE>(a, b, c);
+        }
         match self.operation::<OPCODE>(a, b, c) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
         }
+    }
+
+    fn buffer_operation(
+        &mut self,
+        destination: usize,
+        operation: usize,
+        window: usize,
+    ) -> Result<()> {
+        let range = arguments(window, self.registers.len()).ok_or("invalid buffer arguments")?;
+        let args = range
+            .map(|id| register(&self.registers, id))
+            .collect::<Result<Vec<_>>>()?;
+        let other_bytes = *self.live_strings
+            + self.register_strings
+            + self.suspended_strings
+            + self.native.asynchronous.storage_bytes();
+        let value = self
+            .native
+            .buffers
+            .operation(operation, &args, other_bytes)?;
+        self.assign(destination, value)
     }
 
     fn operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> Result<()> {
@@ -204,10 +250,13 @@ impl Machine<'_> {
             }
             2 => {
                 let value = register(&registers, a)?;
-                if matches!(value, Value::Buffer(_)) {
-                    return Err("serial buffers cannot be stored in state".into());
+                if matches!(
+                    value,
+                    Value::Buffer(_) | Value::ArrayBuffer(_) | Value::ByteView(_)
+                ) {
+                    return Err("buffers cannot be stored in state".into());
                 }
-                if matches!(value, Value::Gpio(_)) {
+                if matches!(value, Value::Gpio(_) | Value::Peripheral(_)) {
                     return Err("GPIO handles cannot be stored in state".into());
                 }
                 if matches!(value, Value::Watchdog(_)) {
@@ -218,7 +267,13 @@ impl Machine<'_> {
                 }
                 if !states[b].same_value(value) {
                     let next = *live_strings - states[b].string_bytes() + value.string_bytes();
-                    if next + register_strings + suspended_strings > MAX_STRING_STORAGE_BYTES {
+                    if next > *live_strings
+                        && next
+                            + register_strings
+                            + suspended_strings
+                            + native.retained_storage_bytes()
+                            > MAX_STRING_STORAGE_BYTES
+                    {
                         return Err("live string storage exceeds 4 MiB".into());
                     }
                     states[b] = value.clone();
@@ -273,7 +328,11 @@ impl Machine<'_> {
                 if native.logs.len() >= 256 || native.log_bytes + text.len() > 65536 {
                     return Err("command log limit exceeded (256 entries / 65536 bytes)".into());
                 }
-                if *live_strings + register_strings + suspended_strings + text.len()
+                if *live_strings
+                    + register_strings
+                    + suspended_strings
+                    + text.len()
+                    + native.retained_storage_bytes()
                     > MAX_STRING_STORAGE_BYTES
                 {
                     return Err("live string storage exceeds 4 MiB".into());
@@ -303,9 +362,14 @@ impl Machine<'_> {
             ),
             22 => {
                 let byte;
+                let borrowed;
                 let bytes: &[u8] = match register(&registers, a)? {
                     Value::String(text) => text.as_bytes(),
                     Value::Buffer(buffer) => buffer,
+                    value @ (Value::ArrayBuffer(_) | Value::ByteView(_)) => {
+                        borrowed = buffers::bytes(value)?;
+                        borrowed.as_ref()
+                    }
                     Value::Number(value)
                         if value.is_finite()
                             && (0.0..=255.0).contains(value)
@@ -337,6 +401,7 @@ impl Machine<'_> {
                     return Err("new Error requires a string message".into());
                 };
                 Some(Value::Error(Rc::new(ErrorValue {
+                    name: "Error",
                     message: message.clone(),
                 })))
             }
@@ -347,7 +412,7 @@ impl Machine<'_> {
                 Some(Value::String(if OPCODE == 24 {
                     error.message.clone()
                 } else {
-                    "Error".into()
+                    error.name.into()
                 }))
             }
             26 => Some(Value::Bool(matches!(
@@ -418,7 +483,7 @@ impl Machine<'_> {
     }
 
     fn interpret(&mut self) -> i32 {
-        let mut pc = 0;
+        let mut pc = self.resume;
         loop {
             if self.tick(self.function_id, pc) != OK {
                 return TRAP;
@@ -477,6 +542,25 @@ impl Machine<'_> {
                 32 => self.perform::<32>(a, b, c),
                 34 => self.perform::<34>(a, b, c),
                 35 => self.perform::<35>(a, b, c),
+                36 => self.perform::<36>(a, b, c),
+                37 => self.perform::<37>(a, b, c),
+                38 => self.perform::<38>(a, b, c),
+                39 => self.perform::<39>(a, b, c),
+                40 => self.perform::<40>(a, b, c),
+                41 => self.perform::<41>(a, b, c),
+                42 => self.perform::<42>(a, b, c),
+                43 => self.perform::<43>(a, b, c),
+                44 => self.perform::<44>(a, b, c),
+                45 => self.perform::<45>(a, b, c),
+                46 => self.perform::<46>(a, b, c),
+                47 => self.perform::<47>(a, b, c),
+                48 => self.perform::<48>(a, b, c),
+                49 => self.perform::<49>(a, b, c),
+                50 => self.perform::<50>(a, b, c),
+                51 => self.perform::<51>(a, b, c),
+                52 => self.perform::<52>(a, b, c),
+                53 => self.perform::<53>(a, b, c),
+                54 => self.perform::<54>(a, b, c),
                 _ => self.trap("invalid opcode"),
             };
             if status == THROWN {
@@ -491,7 +575,7 @@ impl Machine<'_> {
                 }
                 pc = catch_pc;
             } else if status != OK {
-                return TRAP;
+                return status;
             } else {
                 pc += 1;
             }
@@ -533,7 +617,23 @@ pub(super) fn execute(
         error: None,
         failure_function: entry,
         failure_pc: 0,
+        resume: 0,
+        base_depth: 0,
+        compiled,
+        completion: None,
     };
+    if functions[entry].is_async {
+        match machine.native.asynchronous.promise() {
+            Ok(promise) => machine.completion = Some(promise),
+            Err(error) => {
+                return Err(ExecutionFailure {
+                    error: error.into(),
+                    function: functions[entry].name.clone(),
+                    pc: 0,
+                })
+            }
+        }
+    }
     let status = if let Some(compiled) = compiled {
         let context = (&mut machine as *mut Machine<'_>).cast::<Context>();
         // SAFETY: CompiledProgram's constructor requires trusted ABI-compatible
@@ -542,6 +642,24 @@ pub(super) fn execute(
     } else {
         machine.interpret()
     };
+    if status == SUSPENDED && machine.error.is_none() {
+        return Ok((Value::Null, machine.dependencies, machine.failure_pc));
+    }
+    if let Some(promise) = &machine.completion {
+        if status == THROWN {
+            if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
+                async_state::settle(promise, value, true);
+                return Ok((Value::Null, machine.dependencies, machine.failure_pc));
+            }
+        }
+        if status == OK {
+            async_state::settle(
+                promise,
+                machine.returned.clone().unwrap_or(Value::Null),
+                false,
+            );
+        }
+    }
     if status == OK && machine.error.is_none() && machine.suspended.is_empty() {
         if let Some(value) = machine.returned.take() {
             return Ok((value, machine.dependencies, machine.failure_pc));
@@ -556,3 +674,4 @@ pub(super) fn execute(
         pc: machine.failure_pc,
     })
 }
+include!("async_execution.rs");

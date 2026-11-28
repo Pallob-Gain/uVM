@@ -3,7 +3,7 @@
 // never import, evaluate or execute application TypeScript.
 
 const schemas = Object.freeze({
-	input: { required: ['pin'], fields: ['pin', 'pull'] },
+	input: { required: ['pin'], fields: ['pin', 'pull', 'edge', 'debounceMs'] },
 	output: { required: ['pin'], fields: ['pin', 'initial'] },
 });
 
@@ -20,9 +20,11 @@ function options(value, direction) {
 }
 
 export function configureInput(value) {
-	const { pin, pull = 'none' } = options(value, 'input');
+	const { pin, pull = 'none', edge = 'both', debounceMs = 0 } = options(value, 'input');
 	if (!['none', 'up', 'down'].includes(pull)) throw new Error('Invalid GPIO pull configuration');
-	return { pin, direction: 'input', initial: pull === 'up', pull };
+	if (!['rising', 'falling', 'both'].includes(edge)) throw new Error('Invalid GPIO interrupt edge');
+	if (!Number.isInteger(debounceMs) || debounceMs < 0 || debounceMs > 60000) throw new Error('GPIO debounceMs must be an integer from 0 to 60000');
+	return { pin, direction: 'input', initial: pull === 'up', pull, edge, debounceMs };
 }
 
 export function configureOutput(value) {

@@ -83,6 +83,7 @@ export function validateFirmwareHardware(description,native={}) {
 	// Reuse the declarative board/chip catalog; no duplicate lists of valid pins.
 	const validated=validateHardwareConfig(hardware),pins=new Set();
 	for(const gpio of validated.gpios)pins.add(gpio.pin);
+	for(const peripheral of validated.peripherals??[])pins.add(peripheral.pin);
 	for(const uart of validated.uarts??[]){pins.add(uart.pins.tx);pins.add(uart.pins.rx);}
 	for(const bus of validated.buses)for(const pin of Object.values(bus.pins))if(pin!==null)pins.add(pin);
 	if(validated.display)for(const name of ['cs','dc','reset']){const pin=validated.display.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}

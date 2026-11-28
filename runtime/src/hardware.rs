@@ -70,6 +70,8 @@ pub struct Hardware {
     pub gpios: Vec<Gpio>,
     pub display: Option<Display>,
     pub uarts: Vec<Uart>,
+    pub peripherals: Vec<super::peripherals::Peripheral>,
+    pub interrupts: Vec<super::peripherals::GpioInterrupt>,
 }
 
 fn optional_pin(value: usize) -> Option<usize> {
@@ -175,12 +177,14 @@ impl Hardware {
             gpios,
             display,
             uarts,
+            peripherals: Vec::new(),
+            interrupts: Vec::new(),
         };
         hardware.validate(widgets, functions)?;
         Ok(hardware)
     }
 
-    fn validate(&self, widgets: usize, functions: usize) -> Result<()> {
+    pub(super) fn validate(&self, widgets: usize, functions: usize) -> Result<()> {
         let desktop = match (
             self.target.as_str(),
             self.chip.as_str(),
@@ -259,6 +263,10 @@ impl Hardware {
             claim_pin(uart.tx)?;
             claim_pin(uart.rx)?;
         }
+        for peripheral in &self.peripherals {
+            claim_pin(peripheral.pin)?;
+        }
+        super::peripherals::validate(self, functions)?;
         if self.display.is_some() != (widgets != 0) {
             return Err("display must be present exactly when widgets are present".into());
         }
@@ -435,6 +443,7 @@ impl Hardware {
             }
             output.push(']');
         }
+        super::peripherals::configuration_json(self, output);
         output.push('}');
     }
 }

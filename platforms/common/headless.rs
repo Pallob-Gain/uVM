@@ -376,19 +376,31 @@ fn execute(
     let mut output = stdout.lock();
     writeln!(output, "{}", runtime.snapshot_json()?).map_err(|error| error.to_string())?;
     output.flush().map_err(|error| error.to_string())?;
+    let mut input_finished = false;
     loop {
+        // Run one bounded event-loop turn between protocol commands. Even a
+        // continuous input stream must not starve timers or Promise jobs.
+        if runtime.poll_events() {
+            writeln!(output, "{}", runtime.snapshot_json()?).map_err(|error| error.to_string())?;
+            output.flush().map_err(|error| error.to_string())?;
+        }
+        if input_finished {
+            if !runtime.has_pending_events() || runtime.is_faulted() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
         let (line, control) = match input.next() {
             InputRequest::Command(line, control) => (line, control),
             InputRequest::Finished(result) => {
                 result?;
-                break;
+                // EOF stops command input, but scheduled application work has
+                // the same lifetime as it does in a normal JavaScript host.
+                input_finished = true;
+                continue;
             }
             InputRequest::Timeout => {
-                if runtime.poll_system() {
-                    writeln!(output, "{}", runtime.snapshot_json()?)
-                        .map_err(|error| error.to_string())?;
-                    output.flush().map_err(|error| error.to_string())?;
-                }
                 continue;
             }
         };

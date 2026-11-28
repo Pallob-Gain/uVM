@@ -157,6 +157,5 @@ test('unsupported loop forms and implicit condition coercion remain explicit com
 		'for(const key in {name:1}){}',
 		'for(const value of "text"){}',
 		'for(let index=0;index;index++){}',
-		'for(let index=0;index<1;index++){const callback=()=>index;}',
 	]) assert.throws(() => compile(source), /main\.ts:\d+:\d+:/, source);
 });

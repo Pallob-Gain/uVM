@@ -5,6 +5,7 @@
 		"target": "ES2022",
 		"module": "ESNext",
 		"moduleResolution": "Bundler",
+		"moduleDetection": "force",
 		"paths": {
 			"@uvm/hardware": ["./sdk/hardware/index.ts"],
 			"@uvm/display": ["./sdk/display/index.ts"],

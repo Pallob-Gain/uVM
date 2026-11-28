@@ -7,10 +7,11 @@
 
 use super::{execution::Machine, Package};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const OK: i32 = 0;
 pub const THROWN: i32 = 1;
 pub const TRAP: i32 = 2;
+pub const SUSPENDED: i32 = 3;
 
 /// Only pointers to this opaque, invocation-scoped object cross the native ABI.
 #[repr(C)]
@@ -39,6 +40,9 @@ pub struct Handler {
 
 #[derive(Clone, Debug)]
 pub struct Function {
+    pub arity: usize,
+    pub captures: usize,
+    pub is_async: bool,
     pub name: String,
     pub registers: usize,
     pub code: Vec<Instruction>,
@@ -100,6 +104,9 @@ impl Package {
                 .functions
                 .iter()
                 .map(|function| Function {
+                    arity: function.arity,
+                    captures: function.captures,
+                    is_async: function.is_async,
                     name: function.name.clone(),
                     registers: function.registers,
                     code: function
@@ -180,6 +187,9 @@ fn fingerprint(package: &Package) -> u64 {
     hash.number(package.functions.len());
     for function in &package.functions {
         hash.text(&function.name);
+        hash.number(function.arity);
+        hash.number(function.captures);
+        hash.number(usize::from(function.is_async));
         hash.number(function.registers);
         hash.number(function.code.len());
         for instruction in &function.code {
@@ -209,6 +219,13 @@ fn fingerprint(package: &Package) -> u64 {
         }
     } else {
         hash.number(0);
+    }
+    if let Some(hardware) = &package.hardware {
+        if !hardware.peripherals.is_empty() || !hardware.interrupts.is_empty() {
+            let mut metadata = String::new();
+            hardware.json(&mut metadata, package.on_data.as_deref());
+            hash.text(&metadata);
+        }
     }
     hash.0
 }
@@ -325,3 +342,28 @@ operation!(uvm_aot_buffer_get, 31);
 operation!(uvm_aot_buffer_text, 32);
 operation!(uvm_aot_gpio_handle, 34);
 operation!(uvm_aot_native_call, 35);
+
+/// Resume only at a verified saved continuation boundary.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_resume_pc(ctx: *mut Context) -> u32 {
+    machine(ctx).resume_pc() as u32
+}
+operation!(uvm_aot_closure, 36);
+operation!(uvm_aot_cell, 37);
+operation!(uvm_aot_cell_get, 38);
+operation!(uvm_aot_cell_set, 39);
+operation!(uvm_aot_invoke, 40);
+operation!(uvm_aot_async_call, 41);
+operation!(uvm_aot_await, 42);
+operation!(uvm_aot_promise_new, 43);
+operation!(uvm_aot_promise_resolve, 44);
+operation!(uvm_aot_promise_reject, 45);
+operation!(uvm_aot_set_timer, 46);
+operation!(uvm_aot_clear_timer, 47);
+operation!(uvm_aot_date_now, 48);
+operation!(uvm_aot_monotonic_us, 49);
+operation!(uvm_aot_date_new, 50);
+operation!(uvm_aot_date_get, 51);
+operation!(uvm_aot_date_parse, 52);
+operation!(uvm_aot_date_utc, 53);
+operation!(uvm_aot_buffer_op, 54);

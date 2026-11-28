@@ -14,6 +14,9 @@ fn source(code: &[(u8, usize, usize, usize)]) -> aot::Program {
         functions: vec![Function {
             name: "fixture".into(),
             registers: 4,
+            arity: 0,
+            captures: 0,
+            is_async: false,
             code: code
                 .iter()
                 .map(|&(opcode, a, b, c)| Instruction { opcode, a, b, c })
@@ -169,6 +172,85 @@ fn aggregate_instruction_limit_applies_to_public_views() {
         .contains("executable package limit"));
 }
 
+#[test]
+fn async_metadata_and_capture_windows_are_checked_before_emission() {
+    assert!(Program::lower(source(&[(42, 0, 1, 0), (16, 0, 0, 0)]))
+        .unwrap_err()
+        .contains("async function"));
+    let mut invalid = source(&[(36, 0, 0, 0), (16, 0, 0, 0)]);
+    invalid.functions[0].arity = 1;
+    invalid.functions[0].captures = 1;
+    assert!(Program::lower(invalid)
+        .unwrap_err()
+        .contains("capture count"));
+    assert!(Program::lower(source(&[(41, 0, 0, 0), (16, 0, 0, 0)]))
+        .unwrap_err()
+        .contains("async call"));
+    assert!(
+        Program::lower(source(&[(46, 0, 0, 2 << 16), (16, 0, 0, 0)]))
+            .unwrap_err()
+            .contains("timer mode")
+    );
+    assert!(Program::lower(source(&[(51, 0, 0, 12), (16, 0, 0, 0)]))
+        .unwrap_err()
+        .contains("Date accessor"));
+}
+
+#[test]
+fn native_continuations_resume_in_compiled_blocks_and_preserve_throw_edges() {
+    let mut input = source(&[(42, 0, 1, 0), (16, 0, 0, 0), (16, 2, 0, 0)]);
+    input.functions[0].is_async = true;
+    input.functions[0].handlers.push(Handler {
+        start: 0,
+        end: 1,
+        catch_pc: 2,
+        register: 2,
+    });
+    input.functions[0].handler_at[0] = Some(0);
+    let program = Program::lower(input).unwrap();
+    let text = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+    assert!(text.contains("%resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)"));
+    assert!(text.contains("i32 1, label %pc_1"));
+    assert!(text.contains("call i32 @uvm_aot_await(ptr %ctx, i32 0, i32 1, i32 0)"));
+    assert!(text.contains("%thrown_0 = icmp eq i32 %value_0, 1"));
+    assert!(text.contains("ret i32 %value_0"));
+    assert!(!text.contains("interpret"));
+}
+
+#[test]
+fn buffer_operation_windows_are_validated_and_use_the_fixed_runtime_export() {
+    let program = Program::lower(source(&[(54, 1, 0, 1 << 16), (16, 1, 0, 0)])).unwrap();
+    let llvm = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
+    assert!(llvm.contains("call i32 @uvm_aot_buffer_op(ptr %ctx, i32 1, i32 0, i32 65536)"));
+    assert!(!llvm.contains("interpret"));
+    assert!(!llvm.contains("%thrown_0"));
+
+    for (operation, window) in [
+        (31, 1 << 16),      // Unknown suboperation.
+        (0, 0),             // ArrayBuffer allocation requires one argument.
+        (0, 2 << 16),       // Reject excessive arguments as well as missing ones.
+        (0, (1 << 16) | 4), // Argument window exceeds the four registers.
+        (18, 0),            // Concatenation always includes the optional length slot.
+        (18, 33 << 16),     // Call-window bound also applies to concatenation.
+    ] {
+        let error = Program::lower(source(&[(54, 0, operation, window), (16, 0, 0, 0)]));
+        assert!(
+            error.is_err(),
+            "accepted buffer operation {operation}, window {window}"
+        );
+    }
+
+    // Public IR is mutable; validation must run again at the emission boundary.
+    let mut edited = program;
+    edited.functions[0].blocks[0].operation = Operation::Value {
+        opcode: 54,
+        a: 1,
+        b: 0,
+        c: 0,
+    };
+    assert!(emit_llvm(&edited, "x86_64-pc-windows-msvc").is_err());
+}
+
 /// This test is enabled by the same pinned toolchain used by the CLI. Running
 /// LLVM's parser and verifier catches malformed SSA, duplicate labels, and
 /// invalid control flow rather than asserting only on generated text fragments.
@@ -177,16 +259,33 @@ fn llvm_verifies_all_opcode_lowerings_and_exception_paths() {
     let Some(clang) = std::env::var_os("UVM_CLANG") else {
         return;
     };
-    let operations: Vec<_> = (0..=35).map(|opcode| (opcode, 0, 0, 0)).collect();
+    let operations: Vec<_> = (0..=54)
+        .map(|opcode| {
+            (
+                opcode,
+                0,
+                usize::from(opcode == 33),
+                if matches!(opcode, 53 | 54) {
+                    1 << 16
+                } else {
+                    0
+                },
+            )
+        })
+        .collect();
     let mut input = source(&operations);
+    input.functions[0].is_async = true;
+    input
+        .functions
+        .push(source(&[(16, 0, 0, 0)]).functions.remove(0));
     input.functions[0].handlers.push(Handler {
         start: 0,
-        end: 35,
+        end: 54,
         catch_pc: 16,
         register: 0,
     });
-    input.functions[0].handler_at = vec![Some(0); 36];
-    input.functions[0].handler_at[35] = None;
+    input.functions[0].handler_at = vec![Some(0); 55];
+    input.functions[0].handler_at[54] = None;
     let program = Program::lower(input).unwrap();
     let triple = if cfg!(windows) {
         "x86_64-pc-windows-msvc"

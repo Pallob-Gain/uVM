@@ -91,7 +91,7 @@ fn value_type(value: &Value) -> Option<Type> {
         Value::Number(_) => Some(Type::Number),
         Value::Bool(_) => Some(Type::Boolean),
         Value::String(_) => Some(Type::String),
-        Value::Buffer(_) => Some(Type::Buffer),
+        Value::Buffer(_) | Value::ArrayBuffer(_) | Value::ByteView(_) => Some(Type::Buffer),
         _ => None,
     }
 }
@@ -105,6 +105,7 @@ fn external(
         return Err("native call argument count mismatch".into());
     }
     let mut arguments = Vec::with_capacity(values.len());
+    let mut borrowed_buffers = Vec::with_capacity(values.len());
     for (value, expected) in values.iter().zip(binding.parameters) {
         if value_type(value) != Some(*expected) {
             return Err("native library argument type mismatch".into());
@@ -129,6 +130,13 @@ fn external(
                 argument.kind = 4;
                 argument.data = value.as_ptr();
                 argument.len = value.len();
+            }
+            value @ (Value::ArrayBuffer(_) | Value::ByteView(_)) => {
+                borrowed_buffers.push(super::buffers::bytes(value)?);
+                let bytes = borrowed_buffers.last().unwrap().as_ref();
+                argument.kind = 4;
+                argument.data = bytes.as_ptr();
+                argument.len = bytes.len();
             }
             _ => return Err("unsupported native library argument".into()),
         }
@@ -215,8 +223,10 @@ fn external(
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Import {
     GpioRead,
+    Peripheral(super::peripherals::Operation),
     GpioWrite,
     SchedulerYield,
+    ClockMicroseconds,
     WatchdogStart,
     WatchdogFeed,
     WatchdogStop,
@@ -234,8 +244,10 @@ impl Import {
     pub fn name(self) -> &'static str {
         match self {
             Self::GpioRead => "uvm.gpio.read",
+            Self::Peripheral(op) => op.name(),
             Self::GpioWrite => "uvm.gpio.write",
             Self::SchedulerYield => "uvm.scheduler.yield",
+            Self::ClockMicroseconds => "uvm.clock.microseconds",
             Self::WatchdogStart => "uvm.watchdog.start",
             Self::WatchdogFeed => "uvm.watchdog.feed",
             Self::WatchdogStop => "uvm.watchdog.stop",
@@ -245,8 +257,9 @@ impl Import {
     pub fn arity(self) -> usize {
         match self {
             Self::GpioRead => 1,
+            Self::Peripheral(op) => op.arity(),
             Self::GpioWrite => 2,
-            Self::SchedulerYield => 0,
+            Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
             Self::External(binding) => binding.parameters.len(),
         }
@@ -310,9 +323,13 @@ pub(super) fn read_imports(
             ("uvm.gpio.read", 1) => Import::GpioRead,
             ("uvm.gpio.write", 1) => Import::GpioWrite,
             ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
+            ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
             ("uvm.watchdog.start", 1) => Import::WatchdogStart,
             ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
             ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
+            _ if super::peripherals::Operation::lookup(&name, version).is_some() => {
+                Import::Peripheral(super::peripherals::Operation::lookup(&name, version).unwrap())
+            }
             _ => match registry
                 .iter()
                 .find(|binding| binding.name == name && usize::from(binding.version) == version)
@@ -369,7 +386,9 @@ pub(super) fn invoke(
         return external(binding, arguments, &mut native.external_states);
     }
     match import {
+        Import::Peripheral(op) => return super::peripherals::invoke(op, arguments, native),
         Import::SchedulerYield => return native.scheduler_yield(),
+        Import::ClockMicroseconds => return native.monotonic_us().map(Value::Number),
         Import::WatchdogStart => return native.watchdog_start(arguments[0]),
         Import::WatchdogFeed => return native.watchdog_feed(arguments[0]),
         Import::WatchdogStop => return native.watchdog_stop(arguments[0]),
@@ -481,6 +500,63 @@ mod tests {
         assert_eq!(input.as_ref(), output.as_ref());
         assert!(!Rc::ptr_eq(&input, &output));
         assert!(external(&ECHO, &[&Value::Number(1.0)], &mut ExternalState::default()).is_err());
+    }
+
+    #[test]
+    fn native_binary_views_borrow_exact_ranges_and_copy_results() {
+        let mut registry = super::super::buffers::Registry::default();
+        let whole = registry
+            .operation(
+                16,
+                &[&Value::String("abcdef".into()), &Value::Null, &Value::Null],
+                0,
+            )
+            .unwrap();
+        let subset = registry
+            .operation(10, &[&whole, &Value::Number(1.0), &Value::Number(4.0)], 0)
+            .unwrap();
+        let backing = registry.operation(6, &[&whole], 0).unwrap();
+        let result = external(&ECHO, &[&subset], &mut ExternalState::default()).unwrap();
+        let entire = external(&ECHO, &[&backing], &mut ExternalState::default()).unwrap();
+        registry
+            .operation(8, &[&subset, &Value::Number(0.0), &Value::Number(88.0)], 0)
+            .unwrap();
+        assert_eq!(
+            super::super::buffers::bytes(&result).unwrap().as_ref(),
+            b"bcd"
+        );
+        assert_eq!(
+            super::super::buffers::bytes(&entire).unwrap().as_ref(),
+            b"abcdef"
+        );
+        assert_eq!(
+            super::super::buffers::bytes(&whole).unwrap().as_ref(),
+            b"aXcdef"
+        );
+
+        unsafe extern "C" fn two_aliases(call: *mut Call) -> i32 {
+            let call = unsafe { &mut *call };
+            let arguments = unsafe { std::slice::from_raw_parts(call.arguments, 2) };
+            let first = unsafe { std::slice::from_raw_parts(arguments[0].data, arguments[0].len) };
+            let second = unsafe { std::slice::from_raw_parts(arguments[1].data, arguments[1].len) };
+            assert_eq!(first, &second[1..4]);
+            call.result = arguments[0];
+            0
+        }
+        static BOTH: Binding = Binding {
+            name: "test.aliases",
+            version: 1,
+            library: "aliases",
+            parameters: &[Type::Buffer, Type::Buffer],
+            result: Type::Buffer,
+            invoke: two_aliases,
+            dispose: None,
+        };
+        let both = external(&BOTH, &[&subset, &whole], &mut ExternalState::default()).unwrap();
+        assert_eq!(
+            super::super::buffers::bytes(&both).unwrap().as_ref(),
+            b"Xcd"
+        );
     }
 
     unsafe extern "C" fn invalid_result(call: *mut Call) -> i32 {

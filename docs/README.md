@@ -21,6 +21,9 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Smart Hub showcase](smart-hub-guide.md) | Five-screen 800×480 dashboard, simulated controls, retained visibility, progress, and rounded styles |
 | [Application errors and recovery](error-handling.md) | Restricted throw/catch/finally and Error values, `console.error`, cleanup ordering, fatal traps, visible panic diagnostics, and reset |
 | [Execution, yielding, and watchdogs](system-guide.md) | Unlimited default execution, optional budgets, cooperative yielding, cancellable hosts, and application/automatic watchdog handover |
+| [Async, timers, and clocks](async-guide.md) | Async/await, Promise executors, captured variables, timer cancellation, Date, and monotonic microseconds |
+| [GPIO and peripheral workbench](gpios-guide.md) | Digital I/O, interrupts, ADC, LEDC/PWM, MCPWM, PCNT, RMT, simulator controls and reference wiring |
+| [Buffers and binary data](buffer-guide.md) | ArrayBuffer storage, typed arrays, DataView, Buffer text/packet operations, sharing, copying, UART/native access, and bounds |
 | [Images and asset storage](assets-guide.md) | PNG imports, embedded/external builds, Image sizing, lazy loading, and cache limits |
 | [Serial and PuTTY guide](serial-guide.md) | UART source API, Windows COM pairs, native Linux PTYs, driver setup, and optional explicit TCP |
 | [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |
@@ -31,7 +34,10 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 
 | Document | Contents |
 | --- | --- |
-| [AOT native ABI v1](spec/aot-abi-v1.md) | Opaque execution context, generated function contract, managed frames and values, explicit status, and instruction accounting |
+| [AOT native ABI v2](spec/aot-abi-v2.md) | Opaque execution context, native continuation entry points, managed frames and values, status, and instruction accounting |
+| [UVM12 package and protocol](spec/package-v12.md) | Peripheral resources, opaque native handles, GPIO edge callbacks and simulation commands |
+| [UVM11 package and protocol](spec/package-v11.md) | Managed binary storage/views and verified buffer operations |
+| [UVM10 package and protocol](spec/package-v10.md) | Resumable functions, closures, Promise jobs, timers, and clock operations |
 | [UVM9 package and protocol](spec/package-v9.md) | Callable metadata, ordinary calls, opaque GPIO handles, versioned native imports, and transitive binding verification |
 | [UVM8 package and protocol](spec/package-v8.md) | External asset manifests, streaming package reads, single-asset access, and cache bounds |
 | [UVM7 package and protocol](spec/package-v7.md) | Serial `onData` callbacks, immutable byte buffers, and direct event delivery |

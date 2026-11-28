@@ -116,9 +116,7 @@ test('unsupported exception constructs, values and legacy use fail at the source
 		[`const error=new Error(); error.message='changed';`, /Assignment requires/],
 		[`const error=new Error(); console.log(error.stack);`, /Runtime function values|message and name/],
 		[`throw {message:'object'};`, /Runtime function values/],
-		[`throw undefined;`, /Runtime function values/],
 		[`const value:any=1; console.error(value);`, /Runtime function values/],
-		[`console.error(()=>{});`, /Runtime function values/],
 		[`import {state} from '@uvm/core'; const error=state(new Error());`, /No overload/],
 	]) assert.throws(() => compile(source), pattern);
 	for (const body of [`throw new Error('legacy');`, `try{}catch{}`, `console.error('legacy');`]) {

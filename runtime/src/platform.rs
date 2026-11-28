@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub use super::hardware::{Bus, Connection, Display, Gpio, Hardware as HardwareDescription, Uart};
+pub use super::peripherals::{GpioEvent, GpioInterrupt, Peripheral};
 
 /// An application's exclusively owned hardware backend. All methods run on its
 /// execution thread. Configure and shutdown must support repeated reset cycles.
@@ -13,6 +14,24 @@ pub trait PlatformHardware {
     fn gpio_read(&mut self, pin: u16) -> Result<bool, String>;
     fn gpio_write(&mut self, pin: u16, value: bool) -> Result<(), String>;
     fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String>;
+    fn adc_read(&mut self, _resource: u16) -> Result<u16, String> {
+        Err("ADC is unsupported on this platform".into())
+    }
+    fn pwm_duty(&mut self, _resource: u16, _duty: f64) -> Result<(), String> {
+        Err("PWM is unsupported on this platform".into())
+    }
+    fn pcnt_read(&mut self, _resource: u16) -> Result<i32, String> {
+        Err("PCNT is unsupported on this platform".into())
+    }
+    fn pcnt_clear(&mut self, _resource: u16) -> Result<(), String> {
+        Err("PCNT is unsupported on this platform".into())
+    }
+    fn rmt_transmit(&mut self, _resource: u16, _bytes: &[u8]) -> Result<(), String> {
+        Err("RMT is unsupported on this platform".into())
+    }
+    fn poll_gpio_events(&mut self) -> Result<Vec<GpioEvent>, String> {
+        Ok(Vec::new())
+    }
     /// Cooperatively service platform work without reentering application code.
     fn scheduler_yield(&mut self) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -26,6 +45,12 @@ pub trait PlatformHardware {
     }
     fn watchdog_stop(&mut self) -> Result<(), String> {
         Err("application watchdog is not active".into())
+    }
+    fn wall_time_ms(&mut self) -> Result<f64, String> {
+        wall_time_ms()
+    }
+    fn monotonic_us(&mut self) -> Result<f64, String> {
+        Ok(monotonic_us())
     }
     fn shutdown(&mut self);
 }
@@ -125,5 +150,36 @@ impl super::NativeState {
         }
         *output = value;
         Ok(())
+    }
+}
+
+fn wall_time_ms() -> Result<f64, String> {
+    let now = std::time::SystemTime::now();
+    Ok(match now.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as f64,
+        Err(e) => -(e.duration().as_millis() as f64),
+    })
+}
+fn monotonic_us() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as f64
+}
+impl super::NativeState {
+    pub(super) fn wall_time_ms(&mut self) -> Result<f64, String> {
+        if let Some(platform) = &self.platform {
+            platform.borrow_mut().wall_time_ms()
+        } else {
+            wall_time_ms()
+        }
+    }
+    pub(super) fn monotonic_us(&mut self) -> Result<f64, String> {
+        if let Some(platform) = &self.platform {
+            platform.borrow_mut().monotonic_us()
+        } else {
+            Ok(monotonic_us())
+        }
     }
 }

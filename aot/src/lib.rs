@@ -44,6 +44,25 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
         32 => "buffer_text",
         34 => "gpio_handle",
         35 => "native_call",
+        36 => "closure",
+        37 => "cell",
+        38 => "cell_get",
+        39 => "cell_set",
+        40 => "invoke",
+        41 => "async_call",
+        42 => "await",
+        43 => "promise_new",
+        44 => "promise_resolve",
+        45 => "promise_reject",
+        46 => "set_timer",
+        47 => "clear_timer",
+        48 => "date_now",
+        49 => "monotonic_us",
+        50 => "date_new",
+        51 => "date_get",
+        52 => "date_parse",
+        53 => "date_utc",
+        54 => "buffer_op",
         _ => return None,
     })
 }
@@ -111,7 +130,8 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
     checked_triple(triple)?;
     let mut out = format!("; uVM LLVM AOT output. Project license not yet selected.\n; AOT ABI {}, program fingerprint {:016x}.\nsource_filename = \"uvm-aot\"\ntarget triple = \"{triple}\"\n\n", program.abi_version, program.fingerprint);
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
-    for opcode in 0..=35 {
+    out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\n");
+    for opcode in 0..=54 {
         if let Some(name) = operation_name(opcode) {
             writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32)").unwrap();
         }
@@ -119,9 +139,15 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
     for (id, function) in program.functions.iter().enumerate() {
         writeln!(
             out,
-            "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  br label %pc_0"
+            "\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:\n  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume ["
         )
         .unwrap();
+        // A continuation re-enters native control flow directly. There is no
+        // bytecode fetch, and the already-completed await is not charged again.
+        for block in &function.blocks {
+            writeln!(out, "    i32 {}, label %pc_{}", block.pc, block.pc).unwrap();
+        }
+        out.push_str("  ]\n");
         for block in &function.blocks {
             let pc = block.pc;
             let next = next_block(pc, function.blocks.len());
@@ -142,12 +168,25 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
                     let name =
                         operation_name(opcode).ok_or("control opcode in AOT value operation")?;
                     writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
-                    check_status(
-                        &mut out,
-                        &format!("value_{pc}"),
-                        &format!("value_{pc}"),
-                        &next,
-                    );
+                    if matches!(opcode, 40..=43) {
+                        // Application throws use the same catch/finally edge as
+                        // ordinary calls. Suspension status 3 returns intact to
+                        // the scheduler and never enters an exception handler.
+                        throw_status(
+                            &mut out,
+                            pc,
+                            &format!("value_{pc}"),
+                            block.catch,
+                            Some(&next),
+                        );
+                    } else {
+                        check_status(
+                            &mut out,
+                            &format!("value_{pc}"),
+                            &format!("value_{pc}"),
+                            &next,
+                        );
+                    }
                 }
                 Operation::Jump { target } => {
                     writeln!(out, "  br label %pc_{target}").unwrap();
@@ -197,7 +236,7 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
         }
         // The verifier prohibits reachable fallthrough. Retaining an explicit
         // terminator also makes unreachable trailing bytecode well-formed IR.
-        out.push_str("invalid_fallthrough:\n  unreachable\n}\n");
+        out.push_str("invalid_resume:\n  ret i32 2\ninvalid_fallthrough:\n  unreachable\n}\n");
     }
     Ok(out)
 }

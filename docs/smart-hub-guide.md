@@ -1,6 +1,6 @@
 # Smart Hub showcase
 
-Hearth is an original uVM example inspired by the warm cards and multi-screen workflow of [LVGL's Smart Hub demo](https://lvgl.io/demos). It includes an overview, EV charging, home controls, an energy summary, and climate control. Its artwork and application are original uVM examples. TypeScript/TSX compiles to a UVM6 package executed by the Rust VM, and the shared LVGL 9.2.2 renderer displays its retained widgets inside the GTK4 simulator.
+Hearth is an original uVM example inspired by the warm cards and multi-screen workflow of [LVGL's Smart Hub demo](https://lvgl.io/demos). It includes an overview, EV charging, home controls, an energy summary, and climate control. Its artwork and application are original uVM examples. TypeScript/TSX compiles to a package executed by the Rust VM, and the shared LVGL 9.2.2 renderer displays its retained widgets inside the GTK4 simulator. The example build uses UVM8 external images; embedded images require UVM6 or newer.
 
 ## Run it
 
@@ -39,10 +39,19 @@ All readings are simulated. The displayed clock/date and weather are fixed desig
 ## Source organization
 
 - [main.ts](../examples/smart-hub/main.ts) creates the virtual 800×480 display and renders the app.
-- [app.tsx](../examples/smart-hub/app.tsx) declares the state, five retained page trees, controls, and bindings.
+- [app.tsx](../examples/smart-hub/app.tsx) owns shared state and composes the header, five retained screens, and footer.
+- [types.ts](../examples/smart-hub/types.ts) describes the shared `State<T>` handles. Each component accepts only the handles it uses through a typed `Pick<HubState, ...>`.
+- [components/header.tsx](../examples/smart-hub/components/header.tsx) and [components/footer.tsx](../examples/smart-hub/components/footer.tsx) contain the persistent title, connection, and status areas.
+- [screens/overview.tsx](../examples/smart-hub/screens/overview.tsx) contains the dashboard and navigation cards.
+- [screens/charging.tsx](../examples/smart-hub/screens/charging.tsx) contains the charger controls and session statistics.
+- [screens/home.tsx](../examples/smart-hub/screens/home.tsx) contains the lights, lock, music, and climate shortcut controls.
+- [screens/meter.tsx](../examples/smart-hub/screens/meter.tsx) contains the energy summaries and chart selection.
+- [screens/climate.tsx](../examples/smart-hub/screens/climate.tsx) contains temperature and eco-mode controls.
 - [assets/generate.py](../examples/smart-hub/assets/generate.py) regenerates seven original geometric PNG source assets using Python's standard library. Generation is optional; PNGs are included in the source tree and are bundled during compilation.
 
-The single component reflects the current compiler subset: general nested user components and component props are not implemented. The separate bootstrap/component/assets layout still keeps configuration and artwork out of the application behavior. Icons and chart pixels are embedded by default. Build with `node tools/uvm.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm` to keep them in adjacent compiled asset files instead. The simulator loads visible-page images on demand into a bounded cache; it never reads source PNGs or executes the generator. See the [assets guide](assets-guide.md) for relocation and cache configuration.
+The compiler expands named child components at build time. For example, `<Meter page={page} period={period} />` shares the parent's state handles, and the screen reads or writes `props.page.value` and `props.period.value`. Components add no wrapper widgets or runtime rendering calls. All screens remain mounted once, so navigation retains their values and the original hidden-input checks. See [component composition](modules-guide.md#static-component-composition) for the supported props and restrictions.
+
+Icons and chart pixels are embedded by default. The example's `build:smart-hub` script explicitly uses external assets; `node tools/uvm.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm` keeps them in adjacent compiled asset files. The simulator loads visible-page images on demand into a bounded cache; it never reads source PNGs or executes the generator. See the [assets guide](assets-guide.md) for relocation and cache configuration.
 
 ## Retained screens
 

@@ -6,6 +6,7 @@ const sdkExports = new Map([
 	['@uvm/core', new Set(['state', 'log'])],
 	['@uvm/ui', new Set(['View', 'Text', 'Button', 'Image', 'Progress', 'state', 'render'])],
 	['@uvm/target', new Set(['target'])],
+	['@uvm/buffer', new Set(['Buffer'])],
 ]);
 
 export class SourceGraph {
@@ -29,8 +30,8 @@ export class SourceGraph {
 			if (ts.isImportDeclaration(statement)) this.import(statement);
 			else if (ts.isFunctionDeclaration(statement)) {
 				if (!statement.name || !statement.body || statement.typeParameters?.length ||
-					statement.asteriskToken || statement.modifiers?.some(modifier => modifier.kind !== ts.SyntaxKind.ExportKeyword))
-					this.fail(statement, 'Source functions must be synchronous named functions with a body and without generic parameters');
+					statement.asteriskToken || statement.modifiers?.some(modifier => ![ts.SyntaxKind.ExportKeyword, ts.SyntaxKind.AsyncKeyword].includes(modifier.kind)))
+					this.fail(statement, 'Source functions must be named functions with a body and without generic parameters');
 				if (statement.parameters.length > 32) this.fail(statement, 'Source functions support at most 32 parameters');
 				for (const parameter of statement.parameters) {
 					if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.initializer || parameter.questionToken || parameter.modifiers?.length)

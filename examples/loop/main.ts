@@ -1,24 +1,17 @@
-//import {timer } from "@uvm/system";
+import { scheduler, timer } from "@uvm/system";
 
 console.log("Loop example running");
-// const currentTimeuS: number = timer.getMicroseconds();
 
-// console.log("Current time (uS):", currentTimeuS);
+const startTime: number = timer.getMicroseconds();
+console.log("Start time (uS):", startTime);
 
-// const startTime: number = Date.now();
-// console.log("Time:", startTime);
-
-let sum: number = 0;
-for (let i: number = 0; i < 10000; i++) {
-	sum += i;
+let count: number = 0;
+for (let i: number = 0; i < 1000000; i++) {
+    count++;
+    if (i % 10000 === 0) {
+        scheduler.yield();
+    }
 }
-console.log("Sum:", sum);
-// console.log("Elapsed time:", Date.now() - startTime);
 
-// async function checkAsync(): Promise<void> {
-//     console.log("Checking async...");
-//     await new Promise(resolve => setTimeout(resolve, 1000));
-//     console.log("Async check complete.");
-// }
-
-// await checkAsync();
+console.log("Elapsed time (uS):", timer.getMicroseconds() - startTime);
+console.log("Sum:", count);

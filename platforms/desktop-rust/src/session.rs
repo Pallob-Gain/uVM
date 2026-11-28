@@ -103,6 +103,16 @@ impl Session {
 
     /// Accept at most one completed command; never wait for application code.
     pub fn poll(&mut self) -> Result<Option<String>, String> {
+        if let Some(runtime) = &mut self.runtime {
+            if runtime.poll_events() {
+                let snapshot = runtime.snapshot_json()?;
+                self.accept_reply(
+                    serde_json::from_str(&snapshot).map_err(|error| error.to_string())?,
+                )?;
+                return Ok(Some("events".into()));
+            }
+            return Ok(None);
+        }
         let Some(worker) = &mut self.worker else {
             return Ok(None);
         };

@@ -7,6 +7,8 @@ const types = source('./types.ts');
 
 export const SDK_MODULES = Object.freeze({ '@uvm/system': source('./index.ts') });
 export const NATIVE_BINDINGS = Object.freeze([
+	{ source: native, export: 'getMicroseconds', id: 'uvm.clock.microseconds', version: 1,
+		parameters: [], result: 'number', effect: 'clock' },
 	{ source: native, export: 'yieldExecution', id: 'uvm.scheduler.yield', version: 1,
 		parameters: [], result: 'void', effect: 'scheduler' },
 	{ source: native, export: 'start', id: 'uvm.watchdog.start', version: 1,

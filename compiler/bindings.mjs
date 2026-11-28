@@ -73,6 +73,7 @@ export class BindingRegistry {
 		return issued && (expectedKind === undefined || issued.kind === expectedKind) ? issued.metadata : undefined;
 	}
 	record(value) { return this.isHandle(value) ? this.#issued.get(value).record : undefined; }
+	materialization(value) { return this.isHandle(value) ? this.#issued.get(value).materialize : undefined; }
 	open(binding, value) {
 		const collection = this.records[binding.collection];
 		if (binding.singleton && collection !== null) throw new Error(binding.duplicateMessage ?? 'Only one resource of this kind is supported');
@@ -83,7 +84,7 @@ export class BindingRegistry {
 		const index = binding.singleton ? 0 : collection.length;
 		const metadata = Object.freeze({ ...binding.handle, index });
 		const handle = Object.freeze(Object.create(null));
-		this.#issued.set(handle, { kind: binding.handleKind, metadata, record });
+		this.#issued.set(handle, { kind: binding.handleKind, metadata, record, materialize: binding.materialize });
 		if (binding.singleton) this.records[binding.collection] = record;
 		else collection.push(record);
 		return handle;

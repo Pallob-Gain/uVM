@@ -293,7 +293,7 @@ test('uncaught helper exceptions and fatal buffer traps retain callback phase an
 	assert.equal(serial.replies[2].serial[0].rxPending, 0);
 });
 
-test('32 arguments are allowed while unsupported declarations and dynamic function values fail explicitly', () => {
+test('32 arguments are allowed while unsupported declarations and object dispatch fail explicitly', () => {
 	const parameters = count => Array.from({ length: count }, (_, index) => `p${index}:number`).join(',');
 	const arguments_ = count => Array.from({ length: count }, (_, index) => index).join(',');
 	const result = execute(compile(`function edges(${parameters(32)}):number{return p0+p31;}console.log(edges(${arguments_(32)}));`));
@@ -305,13 +305,9 @@ test('32 arguments are allowed while unsupported declarations and dynamic functi
 		`function f(...values:number[]):number{return 0;}console.log(f(1));`,
 		`function f({value}:{value:number}):number{return value;}console.log(f({value:1}));`,
 		`function f<T>(value:T):T{return value;}console.log(f(1));`,
-		`async function f():Promise<number>{return 1;}f();`,
 		`function* f(){yield 1;}f();`,
-		`const f=(value:number)=>value+1;console.log(f(1));`,
 		`function outer(value:number):number{function inner():number{return value;}return inner();}console.log(outer(1));`,
-		`function f(value:number):number{return value;}const alias=f;console.log(alias(1));`,
 		`function f(value:number):number{return value;}const callbacks=[f];console.log(callbacks[0](1));`,
-		`let captured=0;function f():number{captured++;return captured;}console.log(f());`,
 	]) assert.throws(() => compile(source), /function|parameter|argument|closure|supported|static|scalar|configuration|capture/i, source);
 	assert.throws(() => compile(`function announce():void{console.log('void');}console.log(announce());`), /Void helper|void|values/i);
 });

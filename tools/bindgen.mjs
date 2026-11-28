@@ -66,10 +66,10 @@ export function discoverBindings(header,{clang,className,language='c++',includeD
 }
 
 export function declarations(manifest) {
-	const type=value=>value==='buffer'?'SerialBuffer':value;
+	const type=(value,parameter=false)=>value==='buffer'?(parameter?'SerialBuffer | ArrayBuffer | ArrayBufferView':'SerialBuffer'):value;
 	const buffer=manifest.exports.some(binding=>binding.result.type==='buffer'||binding.parameters.some(p=>p.type==='buffer'));
 	return '// uVM generated native library declarations. Project license not yet selected.\n'+(buffer?'import type { SerialBuffer } from "@uvm/hardware";\n':'')+
-		manifest.exports.map(binding=>`export declare function ${binding.name}(${binding.parameters.map(p=>`${p.name}: ${type(p.type)}`).join(', ')}): ${type(binding.result.type)};`).join('\n')+'\n';
+		manifest.exports.map(binding=>`export declare function ${binding.name}(${binding.parameters.map(p=>`${p.name}: ${type(p.type,true)}`).join(', ')}): ${type(binding.result.type)};`).join('\n')+'\n';
 }
 
 function includeName(value) {

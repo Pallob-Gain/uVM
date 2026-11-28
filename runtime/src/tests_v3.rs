@@ -30,6 +30,8 @@ pub(super) fn serial_package() -> Package {
     )];
     package.startup = Some(0);
     package.hardware = Some(Hardware {
+        peripherals: Vec::new(),
+        interrupts: Vec::new(),
         target: "desktop".into(),
         chip: "desktop".into(),
         revision: "1".into(),

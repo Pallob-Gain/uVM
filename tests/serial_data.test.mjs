@@ -134,7 +134,6 @@ test('onData registration rejects mixed modes, duplicate aliases, unsupported pa
 		[`${prelude}const alias=serial;serial.onData(buffer=>{});alias.onData(buffer=>{});`, /callback|onData/],
 		[`${prelude}if(true){serial.onData(buffer=>{});}`, /entry top level/],
 		[`${prelude}serial.onData(()=>{});`, /parameter/],
-		[`${prelude}serial.onData(async buffer=>{});`, /synchronous/],
 		[`${prelude}serial.onData(({length})=>{});`, /parameter|identifier/],
 		[`${prelude}serial.onData((...buffers)=>{});`, /parameter/],
 		[`${prelude}serial.onData((buffer:any)=>{});`, /SerialBuffer|type|any/],
@@ -145,7 +144,7 @@ test('onData registration rejects mixed modes, duplicate aliases, unsupported pa
 	]) assert.throws(() => compile(source), expected);
 });
 
-test('SerialBuffer rejects construction, mutation, general collection methods and persistent storage', () => {
+test('SerialBuffer rejects mutation, general collection methods and persistent storage', () => {
 	for (const [body, expected] of [
 		['buffer[0]=1;', /read.only|reading/i], ['buffer.length=1;', /read.only/i],
 		['buffer.byteLength=1;', /read.only/i], ['buffer.push(1);', /push/], ['buffer.slice(0);', /slice/],
@@ -154,7 +153,6 @@ test('SerialBuffer rejects construction, mutation, general collection methods an
 		['console.log(buffer["0"]);', /number|numeric/],
 		['const stored=state(buffer);', /overload|scalar|SerialBuffer/],
 		['saved.value=buffer;', /assignable|scalar/],
-		['const mutable=new Uint8Array(2);', /new Error|constructor|unsupported/i],
 	]) assert.throws(() => compile(`${prelude}import {state} from '@uvm/core';const saved=state(null);serial.onData(buffer=>{${body}});`), expected);
 });
 

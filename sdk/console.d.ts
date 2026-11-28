@@ -1,6 +1,6 @@
 // uVM console API declarations. A project license has not yet been selected.
 
-/** Bounded logging of scalars, Error values, and received SerialBuffers, joined with one space.
+/** Bounded logging of scalars, Error values, binary memory views and received SerialBuffers, joined with one space.
  * Unknown catch values are accepted; the compiler rejects unsupported objects.
  */
 declare const console: {

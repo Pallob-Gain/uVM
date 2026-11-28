@@ -144,7 +144,7 @@ test('SDK method and callback declarations define UART dispatch without compiler
 	const declarations = join(directory, 'sdk/hardware/types.ts');
 	const original = readFileSync(declarations, 'utf8');
 	const renamed = original.replace('read(): number | null;', 'receiveByte(): number | null;')
-		.replace('write(value: number | string | SerialBuffer)', 'send(value: number | string | SerialBuffer)')
+		.replace('write(value: number |', 'send(value: number |')
 		.replace('onData(handler:', 'onChunk(handler:').replace('onReadable(handler:', 'onBytes(handler:');
 	assert.notEqual(renamed, original);
 	writeFileSync(declarations, renamed);
@@ -178,14 +178,14 @@ test('unsupported SDK instruction signatures fail before arguments can be silent
 		cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
 	const declarations = join(directory, 'sdk/hardware/types.ts');
 	const original = readFileSync(declarations, 'utf8');
-	const updated = original.replace('write(value: number | string | SerialBuffer): void;',
-		'write(value: number | string | SerialBuffer, extra: number): void;');
+	const updated = original.replace(/write\(value: (number \|[^)]+)\): void;/,
+		'write(value: $1, extra: number): void;');
 	assert.notEqual(updated, original);
 	writeFileSync(declarations, updated);
 	const bindings = join(directory, 'sdk/hardware/uart/bindings.mjs');
 	const metadata = readFileSync(bindings, 'utf8');
-	const updatedMetadata = metadata.replace("parameters: [['number', 'string', 'SerialBuffer']]",
-		"parameters: [['number', 'string', 'SerialBuffer'], ['number']]");
+	const updatedMetadata = metadata.replace("parameters: [['number', 'string', 'buffer']]",
+		"parameters: [['number', 'string', 'buffer'], ['number']]");
 	assert.notEqual(updatedMetadata, metadata);
 	writeFileSync(bindings, updatedMetadata);
 	const copied = await import(pathToFileURL(join(directory, 'compiler/index.mjs')).href);

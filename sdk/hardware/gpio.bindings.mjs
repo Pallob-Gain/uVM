@@ -22,6 +22,14 @@ export const NATIVE_BINDINGS = Object.freeze([
 ]);
 
 export const RESOURCE_BINDINGS = Object.freeze([
-	{ source: native, export: 'input', collection: 'gpios', handleKind: 'gpio', direction: 'input', handle: {}, configure: configureInput },
-	{ source: native, export: 'output', collection: 'gpios', handleKind: 'gpio', direction: 'output', handle: {}, configure: configureOutput },
+	{ source: native, export: 'input', collection: 'gpios', handleKind: 'gpio', direction: 'input', handle: {}, configure: configureInput, materialize: { opcode: 'GPIO_HANDLE' } },
+	{ source: native, export: 'output', collection: 'gpios', handleKind: 'gpio', direction: 'output', handle: {}, configure: configureOutput, materialize: { opcode: 'GPIO_HANDLE' } },
+]);
+
+export const STATIC_CALLBACK_BINDINGS = Object.freeze([
+	{ source: types, type: 'GpioInput', member: 'onChange', handleKind: 'gpio', exclusiveGroup: 'edge',
+		allowAsync: false,
+		parameters: [{ type: 'boolean', native: { id: 'uvm.gpio.eventLevel', version: 1, minimumVersion: 12 } }],
+		functionName: 'gpio_change', callbackField: 'onChange', minimumVersion: 12,
+		duplicateMessage: 'Only one onChange callback may be declared per GPIO input' },
 ]);

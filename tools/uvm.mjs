@@ -3,7 +3,7 @@
 import { mkdir, stat, lstat, open, link, unlink, rename } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { dirname, resolve, basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAot, buildAot } from "./aot.mjs";
@@ -37,6 +37,7 @@ Legacy direct App.tsx compilation remains available without --target.
 run opens the native Rust GTK4 simulator; display-free apps without UARTs run without a window.
 --gui opens the simulator hardware panel even for an application without a display.
 --headless prints JSON snapshots. inspect validates and describes a package without running startup.
+Headless runs keep running while timers or ready Promise jobs remain; Ctrl+C stops the process.
 UART applications default to native OS serial: a PTY on Linux, or a setup-required state on Windows.
 --serial UART1=COM11:COM12 opens COM11 for the simulator; open COM12 in your serial monitor.
 Windows needs an installed virtual COM pair; choose an existing pair in the Serial inspector.
@@ -131,6 +132,43 @@ function checkedProcess(command, args, options = {}) {
 	if (result.error) throw new Error(`Could not run ${command}: ${result.error.message}`);
 	if (result.status !== 0) throw new Error(`${basename(command)} exited with ${result.status ?? result.signal}`);
 	return result;
+}
+
+async function runHeadless(executable, args, clicks) {
+	await new Promise((resolveRun, reject) => {
+		const child = spawn(executable, args, { cwd: root, windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
+		let pending = "";
+		const interrupt = () => child.kill("SIGINT");
+		process.once("SIGINT", interrupt);
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", chunk => {
+			process.stdout.write(chunk);
+			pending += chunk;
+			let newline;
+			while ((newline = pending.indexOf("\n")) >= 0) {
+				const line = pending.slice(0, newline).trim();
+				pending = pending.slice(newline + 1);
+				if (!line) continue;
+				try {
+					const reply = JSON.parse(line);
+					if (reply.type === "error" || reply.faulted === true) process.exitCode = 1;
+				} catch { child.kill(); reject(new Error("Runtime returned invalid JSON")); }
+			}
+			if (pending.length > 16 * 1024 * 1024) {
+				child.kill(); reject(new Error("Runtime snapshot exceeds 16 MiB"));
+			}
+		});
+		child.on("error", reject);
+		child.on("close", (code, signal) => {
+			process.removeListener("SIGINT", interrupt);
+			if (code === 0) resolveRun();
+			else reject(new Error(`Runtime exited with ${code ?? signal}`));
+		});
+		child.stdin.on("error", error => { if (error.code !== "EPIPE") reject(error); });
+		// EOF permits the host to drain timers and microtasks; sending quit here
+		// would discard a suspended startup before its first timer can fire.
+		child.stdin.end(clicks.map(id => `click ${id}\n`).join(""));
+	});
 }
 
 function runtimeExecutable(options) {
@@ -270,15 +308,7 @@ async function main() {
 	if (options.hardware && description.application && options.hardware !== description.application.chip) throw new Error(`Package target is ${description.application.target}; --hardware cannot change its compiled target`);
 	if (options.headless || (withoutDisplay && !options.gui)) {
 		const args = [options.input, ...(options.budget ? ["--budget", String(options.budget)] : [])];
-		const result = spawnSync(executable, args, { cwd: root, windowsHide: true, input: [...options.clicks.map(id => `click ${id}`), "quit", ""].join("\n"), encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
-		if (result.stdout) process.stdout.write(result.stdout);
-		if (result.stderr) process.stderr.write(result.stderr);
-		if (result.error) throw new Error(result.error.message);
-		if (result.status !== 0) throw new Error(`Runtime exited with ${result.status ?? result.signal}`);
-		if (result.stdout.trim().split(/\r?\n/).filter(Boolean).some(line => {
-			const reply = JSON.parse(line);
-			return reply.type === "error" || reply.faulted === true;
-		})) process.exitCode = 1;
+		await runHeadless(executable, args, options.clicks);
 		return;
 	}
 	const args = [options.input];

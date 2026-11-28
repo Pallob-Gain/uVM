@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import ts from 'typescript';
+import { validatePeripherals } from './peripherals.mjs';
 
 // Descriptions are data expressed in TypeScript, never imported/evaluated as code.
 function readDescription(relative) {
@@ -61,7 +62,7 @@ function integer(value, min, max, label) {
 }
 
 /** Validate normalized compiler descriptors and produce the application record. */
-export function validateHardwareConfig({ target = 'desktop', buses = [], gpios = [], uarts = [], display = null }) {
+export function validateHardwareConfig({ target = 'desktop', buses = [], gpios = [], uarts = [], peripherals = [], display = null }) {
 	const board = resolveTarget(target);
 	const chip = CHIP_PROFILES[board.chip];
 	buses = structuredClone(buses); gpios = structuredClone(gpios); uarts = structuredClone(uarts); display = structuredClone(display);
@@ -113,9 +114,17 @@ export function validateHardwareConfig({ target = 'desktop', buses = [], gpios =
 		if (!['none', 'up', 'down'].includes(pull) || (gpio.direction === 'output' && pull !== 'none')) throw new Error('Invalid GPIO pull configuration');
 		const initial = gpio.initial ?? (gpio.direction === 'input' && pull === 'up');
 		if (typeof initial !== 'boolean' || (gpio.direction === 'input' && initial !== (pull === 'up'))) throw new Error('Invalid initial GPIO value');
-		const capabilities = [gpio.direction, ...(pull === 'none' ? [] : [`pull-${pull}`])];
-		return { pin: pin(gpio.pin, `GPIO resource ${id}`, capabilities), direction: gpio.direction, initial, pull };
+		let interrupt = {};
+		if (gpio.onChange != null) {
+			if (gpio.direction !== 'input') throw new Error('GPIO onChange requires an input resource');
+			if (!['rising', 'falling', 'both'].includes(gpio.edge)) throw new Error('Invalid GPIO interrupt edge');
+			interrupt = { onChange: integer(gpio.onChange, 0, 4095, 'GPIO callback function'), edge: gpio.edge,
+				debounceMs: integer(gpio.debounceMs, 0, 60000, 'GPIO debounceMs') };
+		}
+		const capabilities = [gpio.direction, ...(pull === 'none' ? [] : [`pull-${pull}`]), ...(gpio.onChange != null ? ['interrupt'] : [])];
+		return { pin: pin(gpio.pin, `GPIO resource ${id}`, capabilities), direction: gpio.direction, initial, pull, ...interrupt };
 	});
+	peripherals = validatePeripherals(peripherals, chip, pin);
 	uarts = uarts.map((uart, id) => {
 		if (!uart || !uart.pins || !chip.uartPorts.includes(uart.port)) throw new Error(`Unavailable UART port ${uart?.port}`);
 		const key = `uart${uart.port}`;
@@ -160,5 +169,5 @@ export function validateHardwareConfig({ target = 'desktop', buses = [], gpios =
 		}
 		display = { driver, width, height, connection };
 	}
-	return { target: board.id, chip: board.chip, revision: board.revision, buses, gpios, display, ...(uarts.length ? { uarts } : {}) };
+	return { target: board.id, chip: board.chip, revision: board.revision, buses, gpios, display, ...(uarts.length ? { uarts } : {}), ...(peripherals.length ? { peripherals } : {}) };
 }

@@ -20,6 +20,8 @@ void uvm_display_close(void);
 int32_t uvm_asset_read(uint32_t offset, uint8_t *bytes, uint32_t length);
 int32_t uvm_console_read(uint8_t *bytes, uint32_t length);
 void uvm_scheduler_yield(void);
+double uvm_wall_time_ms(void);
+double uvm_monotonic_us(void);
 int32_t uvm_watchdog_start(uint32_t timeout_ms);
 int32_t uvm_watchdog_feed(void);
 int32_t uvm_watchdog_stop(void);

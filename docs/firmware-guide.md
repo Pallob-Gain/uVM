@@ -235,3 +235,19 @@ Other libraries can use the native binding generator and explicit recipes.
 Supported signatures, dependencies, platform adapters, and cleanup still need to
 match each library. Installing a library does not imply that every API or
 board-specific dependency is supported.
+
+## Async application work and time
+
+The firmware polls timer callbacks and ready Promise continuations between its
+UART/USB service passes. Async functions and `await` run in the same portable
+execution services as the simulator, with real LLVM continuation blocks in AOT
+mode. Callback segments remain serialized; an `await` releases execution for
+other events, while a tight synchronous loop can still delay them. Reset,
+disposal, and panic cancel pending application work.
+
+`Date.now()` reads ESP-IDF's calendar clock through `gettimeofday()`; firmware
+does not automatically synchronize that clock. `timer.getMicroseconds()` from
+`@uvm/system` reads `esp_timer_get_time()` for monotonic elapsed time since boot.
+Neither API feeds the watchdog. Build `examples/timers/main.ts` to exercise
+async functions, timeout/interval cancellation, clocks, and async finalizers;
+see the [async guide](async-guide.md) for commands and implemented API limits.

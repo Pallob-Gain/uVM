@@ -133,7 +133,7 @@ The Runtime, GPIO, Wiring, and Serial tabs accompany the application preview.
 GPIO outputs show their confirmed levels with color. Input pin squares can be
 clicked to inject a new simulated level; outputs remain application-controlled.
 Wiring shows the compiled GPIO, SPI, I2C, display, and UART declarations.
-SPI/I2C transfer emulation, PWM, ADC, timers, and GPIO interrupts remain future work.
+GPIO edge callbacks, ADC input, PWM duty indicators, PCNT pulse injection, and explicit RMT loopback are implemented; see the [GPIO workbench](../../docs/gpios-guide.md). The Peripherals tab operates on compiled declarations. Raw SPI/I2C transfer emulation remains future work. Async functions and timers execute on the VM worker; see the [async guide](../../docs/async-guide.md). Timer output appears in the Console pane and reset/disposal cancels pending work.
 
 The bottom Console retains bounded `console.log` and `console.error` history.
 Errors and uncaught application failures are visible. Panic or disposal closes
@@ -210,6 +210,11 @@ The `watchdog` mode expects an application that starts a short watchdog and lets
 it expire; it checks timeout, emits Reset, and checks a second timeout. Both keep
 the GTK timer running, report JSON, close the window, and join the execution
 worker. The same watchdog check covers idle expiration after startup returns.
+
+`UVM_SIMULATOR_SMOKE_EXECUTION=async` with the timers example checks timer and
+Promise console output, uses the GTK Reset signal, waits for the second async
+completion, and closes the window/worker. This is a scheduler/host test, not a
+measurement of hardware timer accuracy.
 
 For a diagnostic capture of the actual GTK window, set
 `UVM_SIMULATOR_SCREENSHOT` to a new `.png` path. The host presents the window,

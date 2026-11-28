@@ -74,6 +74,8 @@ fn application(throws: bool) -> Package {
     package.functions = vec![function(code, 1)];
     package.startup = Some(0);
     package.hardware = Some(HardwareDescription {
+        peripherals: Vec::new(),
+        interrupts: Vec::new(),
         target: "desktop".into(),
         chip: "desktop".into(),
         revision: "1".into(),

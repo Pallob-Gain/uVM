@@ -20,7 +20,7 @@ A `.tsx` entry can instead declare a local component beside its top-level GPIO h
 
 ## Reusable helpers and SDK functions
 
-Use named synchronous functions with simple required parameters in local modules. Helpers can accept and return supported scalar values, Error values, immutable SerialBuffers, and branded GPIO handles. For example, [examples/modules/logic.ts](../examples/modules/logic.ts) contains:
+Use named synchronous functions with simple required parameters in local modules. Helpers can accept and return supported scalar values, Error values, immutable SerialBuffers, managed binary memory, and branded GPIO handles. For example, [examples/modules/logic.ts](../examples/modules/logic.ts) contains:
 
 ```ts
 import { toggle, type GpioOutput } from '@uvm/hardware';
@@ -40,7 +40,7 @@ node tools/uvm.mjs run out/modules.uvm
 
 `npm run sim:modules` builds and opens the same example. Click **Toggle LED** to change GPIO7 and inspect the output square, text, and Console. Reset restores the output and state.
 
-Static function namespaces such as `export const math = { add };` support calls through a named identifier (`math.add(1, 2)`). They are compile-time tables, not runtime objects: computed keys, optional access, indexed dispatch, and effectful receivers such as `factory().add(...)` are rejected. Function-valued variables and closures are also unsupported. See the [modules guide](modules-guide.md) for imports, parameter restrictions, purity, and the native binding boundary.
+Static function namespaces such as `export const math = { add };` support calls through a named identifier (`math.add(1, 2)`). They are compile-time tables, not runtime objects: computed keys, optional access, indexed dispatch, and effectful receivers such as `factory().add(...)` are rejected. Supported function values and closures use UVM10; see the [async guide](async-guide.md). The [modules guide](modules-guide.md) covers imports, parameter restrictions, purity, and the native binding boundary.
 
 ## Display application
 
@@ -149,7 +149,7 @@ To inspect this display-free application interactively, open the host's hardware
 node tools/uvm.mjs run out/headless.uvm --gui
 ```
 
-This uses the native Rust simulator. The window shows Runtime, GPIO, Wiring, and Serial inspector tabs plus the bottom Console pane, with no application display or display-size controls. Changing GPIO6 updates its simulated input level; the existing startup logs and GPIO7 output stay unchanged until application code executes. UART data/readable callbacks are an implemented event source; timers and GPIO interrupt callbacks remain future work. Application execution runs on a worker, keeping Stop/Reset and GTK responsive. Optional `scheduler.yield()` gives platform work time to run, but application callbacks remain serialized and require the running callback to return. See [execution and watchdogs](system-guide.md).
+This uses the native Rust simulator. The window shows Runtime, GPIO, Peripherals, Wiring, and Serial inspector tabs plus the bottom Console pane, with no application display or display-size controls. Changing GPIO6 updates its simulated input level; the existing startup logs and GPIO7 output stay unchanged until application code executes. UART callbacks and [timers](async-guide.md) are implemented event sources; GPIO edge callbacks are available when explicitly registered; see the [GPIO workbench](gpios-guide.md). Application execution runs on a worker, keeping Stop/Reset and GTK responsive. Optional `scheduler.yield()` gives platform work time to run synchronously; an `await` lets other application tasks execute. Callbacks remain serialized between suspension points. See [execution and watchdogs](system-guide.md).
 
 For direct JSON-line protocol access, run the Rust host on Windows after building it:
 
@@ -197,7 +197,7 @@ The inspector tabs have distinct responsibilities:
 
 The resizable Console pane below the main workspace collects application log messages across commands. It stays visible independently of the selected inspector tab. **Clear console** clears only the displayed history.
 
-GPIO input changes use the existing `gpio PIN 0|1` command. In this example, only the application button's `click` command executes its handler. No GPIO interrupt, automatic polling, or timer callback is implied. SPI/I2C transfers, ADC, and PWM interaction are not implemented. UART callbacks are supported separately. Wiring describes declarations, and GPIO7 represents a virtual output rather than a connected LED.
+GPIO input changes use the existing `gpio PIN 0|1` command. In this example, only the application button's `click` command executes its handler. No GPIO interrupt, automatic polling, or timer callback is implied. Raw SPI/I2C transfers remain unsupported. ADC/PWM/PCNT/MCPWM/RMT interaction is demonstrated by the separate [GPIO workbench](gpios-guide.md). UART callbacks are supported separately. Wiring describes declarations, and GPIO7 represents a virtual output rather than a connected LED.
 
 Input controls are disabled during pending commands, after an execution fault, or after disposal. Faulted/disposed levels are shown as unavailable; reset recreates resources and refreshes the panel. Closing the window releases the in-process VM and closes serial workers. The same panels work with `out/headless.uvm --gui`, but that startup-only example has no application handler to sample later input changes.
 
@@ -236,7 +236,7 @@ Image supports static `contain` (default), `cover`, and `stretch` fits with near
 
 ## UART send and receive
 
-Import `uart` from `@uvm/hardware` and declare `const serial = uart.open({ port: 'UART1', pins: { tx: 17, rx: 18 }, baudRate: 115200 })` at entry top level. Register `serial.onData((buffer) => { serial.write(buffer); console.log('Received', buffer.length, 'bytes'); });` to receive each chunk directly. The immutable buffer supports `length`, `byteLength`, numeric indexing, and `toString('utf8')`/`toString('hex')`; writes accept buffers, integer bytes, or UTF-8 strings. Check bounds before indexing. Register one synchronous callback with one plain identifier parameter per UART. Buffers cannot be mutated or stored in scalar state. Legacy `onReadable`/`read()` remain available, but cannot be combined with `onData` on one UART.
+Import `uart` from `@uvm/hardware` and declare `const serial = uart.open({ port: 'UART1', pins: { tx: 17, rx: 18 }, baudRate: 115200 })` at entry top level. Register `serial.onData((buffer) => { serial.write(buffer); console.log('Received', buffer.length, 'bytes'); });` to receive each chunk directly. The immutable buffer supports `length`, `byteLength`, numeric indexing, and `toString('utf8')`/`toString('hex')`; writes accept buffers, integer bytes, or UTF-8 strings. Check bounds before indexing. Register one synchronous callback with one plain identifier parameter per UART. Received SerialBuffers cannot be mutated; use `Buffer.from(received)` for a writable copy. UART writes accept managed binary views as well, sending only the view byte range. Buffers cannot be stored in scalar state. See the [buffer guide](buffer-guide.md). Legacy `onReadable`/`read()` remain available, but cannot be combined with `onData` on one UART.
 
 ```sh
 npm run build:serial
@@ -285,23 +285,27 @@ The older `log(value)` import from `@uvm/core` remains as deprecated single-argu
 | `console` (global) | `console.log(...values)`, `console.error(...values)` | Scalars, restricted Error values, and SerialBuffers; startup/handlers and their helpers; error logging requires UVM4 |
 | `Error` (global) | `new Error(string?)`, read-only name/message, `instanceof Error` | UVM4 local values; no state storage, mutation, causes, stacks, or subclasses |
 | `@uvm/core` | Scalar `state(...)` | No timers, async services, or scheduler |
-| `@uvm/system` | `scheduler.yield()`, `watchdog.start({ timeoutMs })`, handle `feed()`/`stop()` | Optional cooperative yielding; one active application watchdog; callbacks remain serialized; runtime-created handles cannot be captured from startup into callbacks |
-| `@uvm/ui` | `View`, `Text`, `Button`, `Image`, `Progress`, `render(Component, { display })`; legacy `state` export | One retained tree; reactive text/View visibility/Progress value, static styles, no component props or dynamic tree structure |
+| `@uvm/system` | `scheduler.yield()`, `watchdog.start({ timeoutMs })`, handle `feed()`/`stop()`, `timer.getMicroseconds()` | Synchronous cooperative yielding, one application watchdog, monotonic elapsed-time clock |
+| Timers (global) | `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` | Serialized callbacks, numeric timer identities, cancellation on reset/disposal |
+| `Promise`, async/await | Executors with resolve/reject, async functions, top-level await | Bounded scheduled jobs and retained frames; see [async guide](async-guide.md) |
+| Binary memory (global; optional `@uvm/buffer` import) | ArrayBuffer, numeric typed arrays, DataView, Buffer | Bounded shared storage, copying and encoding subset; see [buffer guide](buffer-guide.md) |
+| `Date` (global) | Calendar-clock timestamps and supported Date operations | Platform calendar time; embedded clock must be set or synchronized separately |
+| `@uvm/ui` | `View`, `Text`, `Button`, `Image`, `Progress`, `render(Component, { display })`; legacy `state` export | One retained tree; named child components with state/static scalar props; reactive text/View visibility/Progress value and static styles; no dynamic tree structure |
 | Relative `*.png` imports | Typed compile-time Image sources | Embedded UVM5+ pixels or UVM8 generated external resources; no general application file API |
 | `@uvm/display` | `createDisplay({ driver, width, height, connection? })` | `virtual`, SPI `st7789`, I2C `ssd1306`; native drivers remain future work |
-| `@uvm/hardware` | Static `gpio.input`/`gpio.output`; source `read`, `write`, `toggle` (also on `gpio`); `spi.open`, `i2c.open`, `uart.open`, handle operations and UART callbacks | GPIO helpers compile into the package and use trusted native read/write bindings; SPI/I2C/UART/display setup and UART method/callback signatures are defined by their SDK modules; no SPI/I2C transfers, PWM, ADC, or GPIO interrupts |
+| `@uvm/hardware` | Static `gpio.input`/`gpio.output`; source `read`, `write`, `toggle` (also on `gpio`); `spi.open`, `i2c.open`, `uart.open`, handle operations and UART callbacks | GPIO helpers compile into the package and use trusted native read/write bindings; SPI/I2C/UART/display setup and UART method/callback signatures are defined by their SDK modules; GPIO edge callbacks and ADC/LEDC/PWM/MCPWM/PCNT/RMT use the [documented peripheral subset](gpios-guide.md); no raw SPI/I2C transfers |
 | `@uvm/target` | Selected target `id`, `chip`, and `pins` aliases | Static compile-time values; no connected-device discovery |
 
-Resource declarations use `const` and are created at entry top level. GPIO handles can then pass through helper parameters and returns; resource creation inside helpers remains unsupported. Scalar startup expressions, handlers, and helpers can execute supported arithmetic, conditions, and loops. Named synchronous helpers support at most 32 required parameters and arguments, with no defaults, rest, destructuring, optional parameters, generics, async, or generators. Recursion is allowed up to 32 active frames including the startup/callback/binding frame, and every call shares its command's instruction and allocation budgets. `void` calls are statements rather than values.
+Resource declarations use `const` and are created at entry top level. GPIO handles can then pass through helper parameters and returns; resource creation inside helpers remains unsupported. Startup expressions, handlers, and helpers can execute supported arithmetic, conditions, and loops. Functions support simple required parameters, without defaults, rest, destructuring, optional parameters, generics, or generators. Calls and captured values share the bounded argument/register storage. Recursion is allowed up to 32 active frames, with shared execution/allocation budgets. Async functions and timer callbacks use the [resumable execution contract](async-guide.md).
 
 Classic `for (initializer; condition; incrementor)` and `while` loops support unlabelled `break` and `continue`. A `for` initializer runs once; its Boolean condition runs before each iteration; its incrementor runs after the body or a `continue`, but not after a `break`. Any of the three clauses may be omitted. Initializers may use initialized `let`/`const` declarations (including multiple declarations) or expressions. Loop declarations have their own lexical scope. Comma-separated expressions and void helper calls are allowed in initializer/incrementor positions and expression statements. Loop exits run any `finally` blocks they leave. `for...in`, `for...of`, `do...while`, labels, `var`, uninitialized declarations, and implicit condition coercion remain unsupported.
 
-Loops have no default instruction cap in the interpreter, LLVM AOT, or reference firmware. `--budget N` explicitly enables a finite per-command limit for testing/debugging; it includes called helpers and binding reevaluation. Memory and stack bounds remain enforced. `examples/loop/main.ts` sums one million numbers without an override:
+Loops have no default instruction cap in the interpreter, LLVM AOT, or reference firmware. `--budget N` explicitly enables a finite per-command limit for testing/debugging; it includes called helpers and binding reevaluation. Memory and stack bounds remain enforced. `examples/loop/main.ts` counts one million iterations, measures elapsed time, and awaits a timer:
 
 ```powershell
 npm.cmd run build:loop
 node tools/uvm.mjs run out/loop.uvm
-# console output in the snapshot: Sum: 499999500000
+# console output includes Sum: 1000000 and Async check complete.
 ```
 
 `examples/system/main.ts` adds optional yielding and explicitly feeds a watchdog during the computation. ESP32-S3 retains its automatic task watchdog until `watchdog.start()` hands monitoring to application code; stop/reset/disposal restore the automatic policy. A long non-yielding loop can therefore still trigger ESP-IDF's time-based watchdog even though there is no instruction cap. The simulator supports Stop/Reset independently of a looping VM. See the [system guide](system-guide.md) for handover, deadlines, fatal expiry, and application callback boundaries.
@@ -310,7 +314,7 @@ Reactive text, visibility, and Progress bindings may call pure helpers, includin
 
 Named imports/re-exports can use aliases, and named type-only imports/re-exports are erased after checking. PNG files use dedicated default imports. Namespace imports (`import * as ...`), ordinary module default imports, import cycles, and imported top-level side effects remain unsupported. Imported constants must be inert configuration or supported static function tables. Only reachable helper bodies are emitted; unused declarations still undergo source/type checking.
 
-The compiler reports unsupported syntax with a source location. Restricted Error values and callback-local SerialBuffers extend the scalar subset; general JavaScript objects, arrays, closures, dynamic imports, and full JavaScript coercion are not provided. TypeScript checking verifies API shapes; the uVM build additionally resolves target aliases and validates resources.
+The compiler reports unsupported syntax with a source location. Restricted Error values, SerialBuffers, managed binary memory, Date values, Promises, and supported closures extend the scalar subset; general JavaScript objects, arrays, dynamic imports, and full JavaScript coercion are not provided. TypeScript checking verifies API shapes; the uVM build additionally resolves target aliases and validates resources.
 
 ## Build target and simulator preview
 
