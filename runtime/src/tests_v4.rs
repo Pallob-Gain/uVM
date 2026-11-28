@@ -630,7 +630,8 @@ fn v4_truncation_and_rechecksummed_mutations_do_not_panic() {
         repair_header(&mut mutated);
         let _ = Package::from_bytes(&mutated);
     }
-    assert!(Runtime::new(Package::from_bytes(&bytes).unwrap(), 0).is_err());
+    // Executable exception fixtures may cycle; explicitly opt into a test budget.
+    assert!(Runtime::new(Package::from_bytes(&bytes).unwrap(), 1000).is_ok());
 }
 
 #[test]

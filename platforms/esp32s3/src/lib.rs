@@ -11,7 +11,7 @@ use std::{
 use uvm_lvgl::{PixelFormat, Renderer};
 use uvm_runtime::{
     platform::{Connection, HardwareDescription, PlatformHardware},
-    ExternalAssetSource, Runtime,
+    ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 mod application {
     include!(concat!(env!("OUT_DIR"), "/app.rs"));
@@ -52,6 +52,10 @@ extern "C" {
     fn uvm_display_close();
     fn uvm_asset_read(offset: u32, bytes: *mut u8, len: u32) -> i32;
     fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
+    fn uvm_scheduler_yield();
+    fn uvm_watchdog_start(timeout_ms: u32) -> i32;
+    fn uvm_watchdog_feed() -> i32;
+    fn uvm_watchdog_stop() -> i32;
     fn uvm_delay(ms: u32);
     fn uvm_reboot();
 }
@@ -71,7 +75,76 @@ struct Device {
     display: Option<(u32, u32)>,
     generation: u64,
 }
-struct Hardware(Rc<RefCell<Device>>);
+#[derive(Default)]
+struct Console {
+    line: Vec<u8>,
+    overflow: bool,
+    pending: VecDeque<String>,
+}
+impl Console {
+    fn poll(&mut self, control: &ExecutionControl) -> Result<(), String> {
+        let mut bytes = [0u8; 256];
+        let count = unsafe { uvm_console_read(bytes.as_mut_ptr(), bytes.len() as u32) };
+        if count < 0 {
+            return Err("USB console read failed".into());
+        }
+        for byte in &bytes[..count as usize] {
+            if *byte == b'\n' || *byte == b'\r' {
+                if self.overflow {
+                    println!("console.error: USB command exceeds 1023 bytes");
+                } else if !self.line.is_empty() {
+                    if let Ok(line) = std::str::from_utf8(&self.line) {
+                        let line = line.trim();
+                        if matches!(line, "reset" | "dispose" | "reboot") {
+                            // Recovery takes priority over stale queued input,
+                            // including when that input has filled the queue.
+                            self.pending.clear();
+                            self.pending.push_back(line.to_owned());
+                        } else if self.pending.len() < 16 {
+                            self.pending.push_back(line.to_owned());
+                        } else {
+                            println!("console.error: USB command queue is full");
+                        }
+                    } else {
+                        println!("console.error: USB command must be UTF-8");
+                    }
+                }
+                self.line.clear();
+                self.overflow = false;
+            } else if self.line.len() < 1023 && !self.overflow {
+                self.line.push(*byte);
+            } else {
+                self.overflow = true;
+            }
+        }
+        // Host commands are processed only after execution unwinds. Never
+        // borrow or reenter the VM while its native call is still running.
+        if self
+            .pending
+            .iter()
+            .any(|line| matches!(line.as_str(), "reset" | "dispose" | "reboot"))
+        {
+            control.cancel();
+        }
+        Ok(())
+    }
+}
+fn drain_tx(device: &mut Device) -> Result<(), String> {
+    for port in &device.ports {
+        let queue = &mut device.tx[usize::from(*port)];
+        let (front, back) = queue.as_slices();
+        let slice = if front.is_empty() { back } else { front };
+        let written = unsafe {
+            uvm_uart_write_some((*port).into(), slice.as_ptr(), slice.len().min(256) as u32)
+        };
+        if written < 0 {
+            return Err(format!("UART{port} transmitter failed; reset required"));
+        }
+        queue.drain(..written as usize);
+    }
+    Ok(())
+}
+struct Hardware(Rc<RefCell<Device>>, ExecutionControl, Rc<RefCell<Console>>);
 impl PlatformHardware for Hardware {
     fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String> {
         self.shutdown();
@@ -173,7 +246,25 @@ impl PlatformHardware for Hardware {
         device.tx[usize::from(port)].extend(bytes);
         Ok(())
     }
+    fn scheduler_yield(&mut self) -> Result<(), String> {
+        drain_tx(&mut self.0.borrow_mut())?;
+        self.2.borrow_mut().poll(&self.1)?;
+        unsafe { uvm_scheduler_yield() };
+        Ok(())
+    }
+    fn watchdog_start(&mut self, timeout_ms: u32) -> Result<(), String> {
+        checked(unsafe { uvm_watchdog_start(timeout_ms) }, "Watchdog start")
+    }
+    fn watchdog_feed(&mut self) -> Result<(), String> {
+        checked(unsafe { uvm_watchdog_feed() }, "Watchdog feed")
+    }
+    fn watchdog_stop(&mut self) -> Result<(), String> {
+        checked(unsafe { uvm_watchdog_stop() }, "Watchdog stop")
+    }
     fn shutdown(&mut self) {
+        if let Err(error) = self.watchdog_stop() {
+            println!("console.error: {error}");
+        }
         let mut device = self.0.borrow_mut();
         unsafe {
             uvm_display_close();
@@ -269,7 +360,7 @@ fn refresh(
         return Ok(());
     };
     if renderer.as_ref().is_none_or(|(old, _)| *old != generation) {
-        let mut next = Renderer::with_cache_budget(&snapshot["assets"], 1024 * 1024)?;
+        let mut next = Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024)?;
         next.set_pixel_format(PixelFormat::Rgb565);
         *renderer = Some((generation, next));
     }
@@ -299,6 +390,7 @@ fn refresh(
 }
 fn command(
     runtime: &mut Runtime,
+    control: &ExecutionControl,
     device: &Rc<RefCell<Device>>,
     renderer: &mut Option<(u64, Renderer)>,
     line: &str,
@@ -326,6 +418,11 @@ fn command(
             uvm_reboot();
         }
         return;
+    }
+    if line == "reset" {
+        // Only the idle execution owner may clear cancellation, before it
+        // explicitly begins a new run. A running application cannot clear it.
+        control.clear_cancelled();
     }
     if !(line == "reset"
         || line == "dispose"
@@ -358,11 +455,14 @@ fn run() -> Result<(), String> {
     let (mut package, compiled) = (application::package()?, None);
     package.set_asset_source(Box::new(FlashAssets));
     let device = Rc::new(RefCell::new(Device::default()));
-    let mut runtime = Runtime::new_platform(
+    let console = Rc::new(RefCell::new(Console::default()));
+    let control = ExecutionControl::default();
+    let mut runtime = Runtime::new_platform_controlled(
         package,
-        100000,
+        DEFAULT_BUDGET,
         compiled,
-        Box::new(Hardware(device.clone())),
+        Box::new(Hardware(device.clone(), control.clone(), console.clone())),
+        control.clone(),
     )?;
     let mut renderer = None;
     let snapshot = runtime.snapshot_json()?;
@@ -371,32 +471,17 @@ fn run() -> Result<(), String> {
         runtime.command("dispose");
         renderer = None;
     }
-    let mut line = Vec::with_capacity(1024);
-    let mut overflow = false;
     let mut bytes = [0u8; 256];
     loop {
+        let transmitted = drain_tx(&mut device.borrow_mut());
+        if let Err(error) = transmitted {
+            println!("console.error: {error}");
+            runtime.command("dispose");
+            renderer = None;
+        }
         let ports = device.borrow().ports.clone();
         for port in ports {
             if !device.borrow().ports.contains(&port) {
-                break;
-            }
-            let written = {
-                let mut device = device.borrow_mut();
-                let queue = &mut device.tx[usize::from(port)];
-                let (front, back) = queue.as_slices();
-                let slice = if front.is_empty() { back } else { front };
-                let written = unsafe {
-                    uvm_uart_write_some(port.into(), slice.as_ptr(), slice.len().min(256) as u32)
-                };
-                if written > 0 {
-                    queue.drain(..written as usize);
-                }
-                written
-            };
-            if written < 0 {
-                println!("console.error: UART{port} transmitter failed; reset required");
-                runtime.command("dispose");
-                renderer = None;
                 break;
             }
             let received =
@@ -412,28 +497,15 @@ fn run() -> Result<(), String> {
                 for byte in &bytes[..received as usize] {
                     write!(event, "{byte:02x}").unwrap();
                 }
-                command(&mut runtime, &device, &mut renderer, &event);
+                command(&mut runtime, &control, &device, &mut renderer, &event);
             }
         }
-        let count = unsafe { uvm_console_read(bytes.as_mut_ptr(), bytes.len() as u32) };
-        if count > 0 {
-            for byte in &bytes[..count as usize] {
-                if *byte == b'\n' || *byte == b'\r' {
-                    if overflow {
-                        println!("console.error: USB command exceeds 1024 bytes");
-                    } else if !line.is_empty() {
-                        if let Ok(line) = std::str::from_utf8(&line) {
-                            command(&mut runtime, &device, &mut renderer, line.trim());
-                        }
-                    }
-                    line.clear();
-                    overflow = false;
-                } else if line.len() < 1024 && !overflow {
-                    line.push(*byte);
-                } else {
-                    overflow = true;
-                }
-            }
+        console.borrow_mut().poll(&control)?;
+        for _ in 0..16 {
+            let Some(line) = console.borrow_mut().pending.pop_front() else {
+                break;
+            };
+            command(&mut runtime, &control, &device, &mut renderer, &line);
         }
         unsafe {
             uvm_delay(5);

@@ -119,6 +119,7 @@ pub struct Simulator {
     smoke_phase: usize,
     smoke_action: String,
     focused_button: Option<usize>,
+    initialized: bool,
     discovery: Option<(
         mpsc::Receiver<Result<Vec<serial::VirtualComPair>, String>>,
         JoinHandle<()>,
@@ -127,7 +128,7 @@ pub struct Simulator {
 
 impl Simulator {
     fn new(options: Options) -> Result<Self, String> {
-        let mut session = Session::load(&options.package, options.budget)?;
+        let mut session = Session::load_async(&options.package, options.budget)?;
         let application = session.snapshot["application"].clone();
         let settings_path = settings::path_for(&options.package);
         let saved = match if options.smoke {
@@ -231,6 +232,7 @@ impl Simulator {
             smoke_phase: 0,
             smoke_action: String::new(),
             focused_button: None,
+            initialized: false,
             discovery: None,
         };
         if app.healthy() {
@@ -243,7 +245,10 @@ impl Simulator {
     }
 
     fn healthy(&self) -> bool {
-        !self.session.is_faulted() && !self.session.is_disposed() && self.host_error.is_none()
+        self.initialized
+            && !self.session.is_faulted()
+            && !self.session.is_disposed()
+            && self.host_error.is_none()
     }
 
     fn stop_serial(&mut self) {
@@ -274,13 +279,43 @@ impl Simulator {
             self.host_error = None;
         }
         self.session.command(command)?;
+        Ok(())
+    }
+
+    fn poll_session(&mut self) {
+        // Completion is serialized on the GTK thread. No application callback
+        // can reenter a borrowed VM or touch GTK from the execution worker.
+        for _ in 0..4 {
+            let command = match self.session.poll() {
+                Ok(Some(command)) => command,
+                Ok(None) => break,
+                Err(error) => {
+                    self.message = error.clone();
+                    self.session.append_log("error", &error);
+                    self.host_error = Some(error);
+                    self.stop_serial();
+                    break;
+                }
+            };
+            if !self.initialized || command == "startup" {
+                self.initialized = true;
+                self.smoke_initial = self.session.snapshot.clone();
+            }
+            if let Err(error) = self.completed(&command) {
+                self.message = error.clone();
+                self.session.append_log("error", &error);
+            }
+        }
+    }
+
+    fn completed(&mut self, command: &str) -> Result<(), String> {
         if let Err(error) = self.renderer.sync(&self.session.snapshot) {
             self.host_error = Some(error.clone());
             self.renderer.clear_textures();
             self.stop_serial();
             return Err(error);
         }
-        if reset && self.healthy() {
+        if matches!(command, "startup" | "reset") && self.healthy() {
             for row in self.serial.values_mut() {
                 row.connect();
             }
@@ -303,6 +338,9 @@ impl Simulator {
         }
         for row in self.serial.values_mut() {
             row.flush();
+        }
+        if self.session.is_busy() {
+            return;
         }
         // One bounded chunk per UI frame, rotating across UARTs.
         for offset in 0..3 {
@@ -373,7 +411,7 @@ impl Simulator {
         if self.host_error.is_some() {
             return;
         }
-        let healthy = self.healthy();
+        let healthy = self.healthy() && !self.session.is_busy();
         if let Err(error) = self.renderer.paint(
             context,
             size,
@@ -393,13 +431,16 @@ impl Simulator {
     fn shutdown(&mut self) {
         self.stop_serial();
         self.renderer.clear();
-        let _ = self.session.command("dispose");
+        self.session.close();
         if let Some((_, worker)) = self.discovery.take() {
             let _ = worker.join();
         }
     }
 
     fn smoke_step(&mut self) -> Result<Option<Value>, String> {
+        if self.session.is_busy() || !self.initialized {
+            return Ok(None);
+        }
         if !self.healthy() {
             if let Some(error) = &self.host_error {
                 return Err(error.clone());
@@ -431,17 +472,6 @@ impl Simulator {
                 self.smoke_action = "button".into();
             } else if let Some((&port, _)) = self.serial.first_key_value() {
                 self.command(&format!("serial {port} 75564d00ff"))?;
-                let echoed = self.session.snapshot["serialTx"]
-                    .as_array()
-                    .is_some_and(|tx| {
-                        tx.iter().any(|record| {
-                            record["port"].as_u64() == Some(port as u64)
-                                && record["data"] == "75564d00ff"
-                        })
-                    });
-                if !echoed {
-                    return Err("Smoke serial callback did not echo binary bytes".into());
-                }
                 self.smoke_action = "serial".into();
             } else if self.session.snapshot["gpio"]
                 .as_array()
@@ -455,6 +485,20 @@ impl Simulator {
             return Ok(None);
         }
         if self.smoke_phase == 1 {
+            if self.smoke_action == "serial" {
+                let port = *self.serial.first_key_value().unwrap().0;
+                let echoed = self.session.snapshot["serialTx"]
+                    .as_array()
+                    .is_some_and(|tx| {
+                        tx.iter().any(|record| {
+                            record["port"].as_u64() == Some(port as u64)
+                                && record["data"] == "75564d00ff"
+                        })
+                    });
+                if !echoed {
+                    return Err("Smoke serial callback did not echo binary bytes".into());
+                }
+            }
             if self.smoke_action == "button"
                 && self.session.snapshot["widgets"] == self.smoke_initial["widgets"]
                 && self.session.snapshot["states"] == self.smoke_initial["states"]
@@ -528,6 +572,7 @@ struct Widgets {
     draws: Rc<Cell<usize>>,
     click: gtk::GestureClick,
     reset: gtk::Button,
+    stop: gtk::Button,
     rotate: gtk::Button,
     status: gtk::Label,
     message: gtk::Label,
@@ -674,6 +719,9 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     let reset = gtk::Button::with_label("Reset application");
     button_action(&reset, model, |state| state.submit("reset"));
     title.append(&reset);
+    let stop = gtk::Button::with_label("Stop application");
+    button_action(&stop, model, |state| state.submit("dispose"));
+    title.append(&stop);
     root.append(&title);
     root.append(&note(&filename));
     let status = label("");
@@ -1125,6 +1173,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         draws,
         click,
         reset,
+        stop,
         rotate,
         status,
         message,
@@ -1145,6 +1194,90 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
 }
 
 impl Widgets {
+    // Explicit diagnostic mode uses the real toolbar signals while the GTK
+    // timer keeps running. It exercises blocked startup and idle WDT expiry.
+    fn execution_smoke(
+        &self,
+        model: &Model,
+        mode: &str,
+        phase: &Cell<usize>,
+    ) -> Result<Option<Value>, String> {
+        enum Action {
+            Wait,
+            Stop,
+            Reset,
+            Done,
+        }
+        let action = {
+            let state = model.borrow();
+            if state.started.elapsed() > Duration::from_secs(10) {
+                return Err("Execution-control smoke timed out".into());
+            }
+            if let Some(error) = &state.host_error {
+                return Err(error.clone());
+            }
+            if state.frames < 3 {
+                Action::Wait
+            } else if mode == "stop" {
+                match phase.get() {
+                    0 | 2 => {
+                        if !state.session.is_busy() {
+                            return Err("Stop smoke requires a running infinite application".into());
+                        }
+                        Action::Stop
+                    }
+                    1 | 3 if state.session.is_busy() => Action::Wait,
+                    1 | 3 => {
+                        if !state.session.is_disposed() {
+                            return Err("GTK Stop did not dispose the application".into());
+                        }
+                        if phase.get() == 1 {
+                            Action::Reset
+                        } else {
+                            Action::Done
+                        }
+                    }
+                    _ => return Err("Invalid execution smoke phase".into()),
+                }
+            } else if state.session.is_busy() || !state.session.is_faulted() {
+                Action::Wait
+            } else {
+                if !state.session.snapshot["failure"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("watchdog"))
+                {
+                    return Err(format!(
+                        "Expected watchdog timeout: {}",
+                        state.session.snapshot["failure"]
+                    ));
+                }
+                if phase.get() == 0 {
+                    Action::Reset
+                } else {
+                    Action::Done
+                }
+            }
+        };
+        match action {
+            Action::Wait => Ok(None),
+            Action::Stop => {
+                phase.set(phase.get() + 1);
+                self.stop.emit_clicked();
+                Ok(None)
+            }
+            Action::Reset => {
+                phase.set(phase.get() + 1);
+                self.reset.emit_clicked();
+                Ok(None)
+            }
+            Action::Done => Ok(Some(
+                json!({"ok":true,"host":"rust-gtk4","executionWorker":true,
+                "gtkSignalsVerified":true,"resetVerified":true,"cancellationVerified":mode=="stop",
+                "watchdogTimeoutVerified":mode=="watchdog"}),
+            )),
+        }
+    }
+
     fn verify_preview_controls(&self, model: &Model) -> Result<(), String> {
         let original = model.borrow().preview.clone();
         let Some(original) = original else {
@@ -1223,13 +1356,15 @@ impl Widgets {
             logs,
         ) = {
             let state = model.borrow();
-            let healthy = state.healthy();
+            let healthy = state.healthy() && !state.session.is_busy();
             let status = if let Some(error) = &state.host_error {
                 format!("Renderer error: {error} - reset to retry")
             } else if state.session.is_faulted() {
                 "Application panicked - reset to restart".into()
             } else if state.session.is_disposed() {
                 "Application disposed - reset to restore resources".into()
+            } else if state.session.is_busy() {
+                "Application executing - Stop and Reset remain available".into()
             } else {
                 "Compiled bytecode running in the Rust VM".into()
             };
@@ -1427,6 +1562,15 @@ fn capture_window(
 }
 
 pub fn run(options: Options) -> Result<(), String> {
+    let execution_smoke = std::env::var("UVM_SIMULATOR_SMOKE_EXECUTION").ok();
+    if execution_smoke
+        .as_ref()
+        .is_some_and(|mode| !options.smoke || !matches!(mode.as_str(), "stop" | "watchdog"))
+    {
+        return Err(
+            "UVM_SIMULATOR_SMOKE_EXECUTION requires --smoke-test and stop or watchdog".into(),
+        );
+    }
     let screenshot = std::env::var_os("UVM_SIMULATOR_SCREENSHOT").map(PathBuf::from);
     if let Some(path) = &screenshot {
         if options.smoke {
@@ -1496,6 +1640,8 @@ pub fn run(options: Options) -> Result<(), String> {
         let tick_application = application.downgrade();
         let screenshot = screenshot.clone();
         let capture_started = Instant::now();
+        let execution_smoke = execution_smoke.clone();
+        let execution_phase = Cell::new(0);
         let hold = application.hold();
         let source = glib::timeout_add_local(Duration::from_millis(16), move || {
             let _keep_alive = &hold;
@@ -1512,9 +1658,10 @@ pub fn run(options: Options) -> Result<(), String> {
             {
                 let mut state = tick_model.borrow_mut();
                 state.frames += 1;
+                state.poll_session();
                 state.poll_discovery();
                 state.tick_serial();
-                if smoke {
+                if smoke && execution_smoke.is_none() {
                     // Hidden GTK windows do not emit draw signals. Exercise the
                     // same renderer with a bounded offscreen viewport instead.
                     if state.preview.is_some() {
@@ -1537,9 +1684,18 @@ pub fn run(options: Options) -> Result<(), String> {
                     }
                 }
             }
-            if smoke && outcome.is_none() {
+            if smoke && execution_smoke.is_none() && outcome.is_none() {
                 if let Err(error) = widgets.dispatch_smoke(&tick_model, before_phase) {
                     outcome = Some(Err(error));
+                }
+            }
+            if let Some(mode) = &execution_smoke {
+                if outcome.is_none() {
+                    match widgets.execution_smoke(&tick_model, mode, &execution_phase) {
+                        Ok(Some(value)) => outcome = Some(Ok(value)),
+                        Ok(None) => {},
+                        Err(error) => outcome = Some(Err(error)),
+                    }
                 }
             }
             if let Some(path) = &screenshot {
@@ -1547,7 +1703,7 @@ pub fn run(options: Options) -> Result<(), String> {
                     let state = tick_model.borrow();
                     (state.frames, state.preview.is_some())
                 };
-                if frames >= 2 {
+                if frames >= 2 && tick_model.borrow().initialized && !tick_model.borrow().session.is_busy() {
                     outcome = match tick_window.upgrade() {
                         Some(window) => match capture_window(&window, &widgets, display, path) {
                             Ok(Some(value)) => Some(Ok(value)),

@@ -117,7 +117,7 @@ test('unsupported language features report a source location instead of being ig
 		app('return <View><Text>{Math.random()}</Text></View>;'),
 		app('return <View>{true ? <Text>A</Text> : <Text>B</Text>}</View>;'),
 		app('const count = state(0); return <View><Text>{count.value++}</Text></View>;'),
-		app('return <View><Button onClick={() => { for (let n = 0; n < 2; n++) {} }}>Go</Button></View>;'),
+		app('return <View><Button onClick={() => { for (const n of [1, 2]) {} }}>Go</Button></View>;'),
 		app('const count = state(0); return <View><Button onClick={() => { if (count.value) count.value++; }}>Go</Button></View>;'),
 	];
 	for (const source of sources) assert.throws(() => compileSource(source), /app\.tsx:\d+:\d+:/);

@@ -40,7 +40,10 @@ impl Machine<'_> {
     pub(super) fn tick(&mut self, function: usize, pc: usize) -> i32 {
         self.failure_function = self.function_id;
         self.failure_pc = pc;
-        if self.metrics.instructions >= self.budget {
+        if let Some(error) = self.native.system.control.failure() {
+            return self.trap(error);
+        }
+        if self.budget != 0 && self.metrics.instructions >= self.budget {
             return self.trap("instruction budget exhausted");
         }
         // This checks bounds and code identity, without fetching an instruction
@@ -48,7 +51,7 @@ impl Machine<'_> {
         if function != self.function_id || pc >= self.functions[self.function_id].code.len() {
             return self.trap("instruction pointer out of bounds");
         }
-        self.metrics.instructions += 1;
+        self.metrics.instructions = self.metrics.instructions.saturating_add(1);
         OK
     }
 
@@ -206,6 +209,9 @@ impl Machine<'_> {
                 }
                 if matches!(value, Value::Gpio(_)) {
                     return Err("GPIO handles cannot be stored in state".into());
+                }
+                if matches!(value, Value::Watchdog(_)) {
+                    return Err("watchdog handles cannot be stored in state".into());
                 }
                 if !states[b].same_type(value) {
                     return Err("state assignment changes its scalar type".into());

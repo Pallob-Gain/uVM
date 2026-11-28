@@ -57,13 +57,15 @@ Supported behavior:
 
 Use these constructs in startup code, UI click handlers, or UART data/readable callbacks. An imported TSX component can contain exception-handling event code when built through a bootstrap entry. Direct legacy TSX compilation with an exported `App` rejects the new features; add a `main.ts` entry and compile that file.
 
-Each `new Error(...)` creates a distinct value: two Errors with identical messages are not equal, while an alias or caught reference keeps the same identity. Error values can be held in local variables but cannot be stored in scalar state cells; existing callback-capture restrictions still apply. Construction and `instanceof` require the global Error constructor. Constructor aliases, type assertions, Error mutation, causes, stack traces, subclasses, general object properties, catch destructuring, `break`, and `continue` are unsupported. Reactive bindings cannot construct Errors, throw, handle exceptions, or log.
+Each `new Error(...)` creates a distinct value: two Errors with identical messages are not equal, while an alias or caught reference keeps the same identity. Error values can be held in local variables but cannot be stored in scalar state cells; existing callback-capture restrictions still apply. Construction and `instanceof` require the global Error constructor. Constructor aliases, type assertions, Error mutation, causes, stack traces, subclasses, general object properties, catch destructuring, and labelled loop exits are unsupported. Reactive bindings cannot construct Errors, throw, handle exceptions, or log.
 
 With strict TypeScript, a catch variable is `unknown`. Pass it directly to `console.error`, or narrow it with `instanceof Error` before reading `.message`/`.name`. Do not annotate it as `catch (error: Error)`. This follows TypeScript's [catch-variable guidance](https://www.typescriptlang.org/tsconfig/useUnknownInCatchVariables.html) within uVM's restricted value model.
 
 ## Finally and rethrow
 
 For supported control flow, finalizers follow JavaScript ordering. A `finally` block runs once when its try/catch finishes normally, throws explicitly, or returns from a callback. Nested finalizers run from the innermost outward. A return expression is evaluated before cleanup; changing a local in `finally` does not change that pending return value. If the finalizer completes normally, the pending return or throw continues. A `return` or explicit `throw` from the finalizer replaces the pending result, including suppressing a throw with a return. A finalizer's throw can reach an enclosing catch but cannot reenter its own catch. These rules follow [ECMAScript TryStatement evaluation](https://tc39.es/ecma262/multipage/ecmascript-language-statements-and-declarations.html#sec-try-statement-runtime-semantics-evaluation).
+
+Unlabelled `break` and `continue` in `for`/`while` loops also run finalizers when leaving their try/catch regions. A `continue` reaches the `for` incrementor after cleanup. A loop entirely inside a try does not run that try's finalizer on each internal loop exit. A finalizer can replace a pending return, throw, or loop exit with its own return, throw, break, or continue; the same loop and lexical-scope restrictions still apply.
 
 ```ts
 try {

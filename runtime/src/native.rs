@@ -216,6 +216,10 @@ fn external(
 pub(super) enum Import {
     GpioRead,
     GpioWrite,
+    SchedulerYield,
+    WatchdogStart,
+    WatchdogFeed,
+    WatchdogStop,
     External(&'static Binding),
 }
 
@@ -231,6 +235,10 @@ impl Import {
         match self {
             Self::GpioRead => "uvm.gpio.read",
             Self::GpioWrite => "uvm.gpio.write",
+            Self::SchedulerYield => "uvm.scheduler.yield",
+            Self::WatchdogStart => "uvm.watchdog.start",
+            Self::WatchdogFeed => "uvm.watchdog.feed",
+            Self::WatchdogStop => "uvm.watchdog.stop",
             Self::External(binding) => binding.name,
         }
     }
@@ -238,6 +246,8 @@ impl Import {
         match self {
             Self::GpioRead => 1,
             Self::GpioWrite => 2,
+            Self::SchedulerYield => 0,
+            Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
             Self::External(binding) => binding.parameters.len(),
         }
     }
@@ -299,6 +309,10 @@ pub(super) fn read_imports(
         let import = match (name.as_str(), version) {
             ("uvm.gpio.read", 1) => Import::GpioRead,
             ("uvm.gpio.write", 1) => Import::GpioWrite,
+            ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
+            ("uvm.watchdog.start", 1) => Import::WatchdogStart,
+            ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
+            ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
             _ => match registry
                 .iter()
                 .find(|binding| binding.name == name && usize::from(binding.version) == version)
@@ -354,6 +368,13 @@ pub(super) fn invoke(
     if let Import::External(binding) = import {
         return external(binding, arguments, &mut native.external_states);
     }
+    match import {
+        Import::SchedulerYield => return native.scheduler_yield(),
+        Import::WatchdogStart => return native.watchdog_start(arguments[0]),
+        Import::WatchdogFeed => return native.watchdog_feed(arguments[0]),
+        Import::WatchdogStop => return native.watchdog_stop(arguments[0]),
+        _ => {}
+    }
     let Value::Gpio(handle) = arguments[0] else {
         return Err("native GPIO operation requires an opaque GPIO handle".into());
     };
@@ -374,7 +395,7 @@ pub(super) fn invoke(
             native.gpio_write(handle.resource, value)?;
             Ok(Value::Null)
         }
-        Import::External(_) => unreachable!("external bindings were handled above"),
+        _ => unreachable!("other bindings were handled above"),
     }
 }
 

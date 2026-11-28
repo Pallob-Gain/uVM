@@ -16,7 +16,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub const HELP: &'static str = "uVM Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget 1..10000000] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n\nRuns the verified package in process. No Python or runtime helper is required.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\n";
+    pub const HELP: &'static str = "uVM Rust GTK4 simulator\n\n  uvm-simulator PACKAGE.uvm [--gui] [--hardware esp32s3|desktop]\n      [--display WIDTHxHEIGHT] [--budget INSTRUCTIONS] [--asset-cache-mib 1..64]\n      [--serial UART1=auto|pty|COM11:COM12|tcp:PORT ...] [--smoke-test]\n\nRuns the verified package on an execution worker. No Python or runtime helper is required.\nExecution has no instruction cap by default; --budget sets an explicit positive limit.\nVisible images load on demand; the image pixel cache defaults to 4 MiB.\nSerial defaults to a native PTY on POSIX or setup-required on Windows.\nFor a COM pair, the first device is the simulator and the second is the monitor.\nTCP is explicit opt-in; tcp:0 selects an available loopback port.\n";
 
     pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self {
@@ -69,9 +69,9 @@ impl Options {
                                 options.budget = value
                                     .parse::<u64>()
                                     .ok()
-                                    .filter(|value| (1..=10_000_000).contains(value))
+                                    .filter(|value| *value > 0)
                                     .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
-                                    .ok_or("Budget must be an integer from 1 to 10000000")?;
+                                    .ok_or("Budget must be a positive integer")?;
                             }
                             "--serial" => {
                                 let (port, endpoint) = parse_serial(&value)?;
@@ -209,7 +209,7 @@ mod tests {
         assert!(parse(&["--help"]).unwrap().help);
         for values in [
             &["app.uvm", "--display", "0x480"][..],
-            &["app.uvm", "--budget", "10000001"],
+            &["app.uvm", "--budget", "0"],
             &["app.uvm", "--budget", "+1"],
             &["app.uvm", "--serial", "UART1=tcp:65536"],
             &["app.uvm", "--serial", "UART1=auto\n"],

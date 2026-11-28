@@ -77,6 +77,23 @@ unless `--gui` is supplied. UART applications open the GUI to keep their endpoin
 available. `--headless` prints runtime snapshots and exits; it does not keep a
 serial endpoint open.
 
+Application startup and callbacks execute on a dedicated worker, with no default
+instruction cap. `--budget N` supplies an optional positive instruction limit.
+The GTK thread remains responsive during a long or infinite computation;
+**Stop application**, **Reset application**, and window close cancel execution
+at VM/AOT instruction boundaries and release its resources. Reset installs a
+fresh cancellation token and reruns the same loaded package. Host message queues
+remain bounded, and GTK objects never move to the execution worker.
+
+`scheduler.yield()` lets the platform scheduler run without feeding a watchdog.
+Application callbacks still run to completion: incoming serial bytes remain in
+bounded transport queues until the active startup/callback returns, and display
+changes become visible after that command completes. Yielding does not dispatch
+another callback into an active VM. A TypeScript-started watchdog is monitored
+independently of the worker, including while the application is idle; expiry
+produces a panic snapshot and releases resources. See the system API documentation
+for firmware watchdog handoff behavior.
+
 ## Window and display
 
 The application display is painted in logical pixels and scaled to fit the
@@ -147,8 +164,8 @@ virtual-port provider is still a separate operating-system dependency.
 
 TCP remains explicit through `--serial UART1=tcp:PORT`; `tcp:0` chooses an available
 loopback port. It is not an OS serial device. Native PTY/COM and optional TCP
-workers only move bytes; callbacks execute in the portable VM on the UI thread
-under the command instruction budget. The host bounds queues, buffers startup
+workers only move bytes; callbacks execute in the portable VM on its execution
+worker, with an instruction budget only when explicitly requested. The host bounds queues, buffers startup
 output while setup is pending, and closes workers/handles on replacement, reset,
 fault, disposal, or window closure. Reset can change a PTY path or automatic TCP
 port, so reconnect using the displayed monitor address.
@@ -160,7 +177,8 @@ and terminal setup. The driver requirement is unchanged by moving the host to Ru
 
 | Module | Responsibility |
 | --- | --- |
-| `session.rs` | Verified package loading, in-process VM commands, bounded logs and one-time TX consumption |
+| `session.rs` | Verified immutable metadata/assets, asynchronous VM replies, bounded logs and one-time TX consumption |
+| `worker.rs` | Owner-thread VM execution, bounded command/reply transport, cancellation and idle watchdog polling |
 | `renderer.rs` | Present LVGL framebuffer pixels in the GTK preview |
 | `../lvgl/` | Validated retained scene, logical layout, LVGL widgets/text/images, bounded asset cache and hit testing |
 | `app.rs` | Native window, inspectors, preview controls, serial polling and lifecycle |
@@ -184,6 +202,14 @@ journeys, and serial transport. Platform-specific PTY tests run on POSIX. Native
 smokes create a window, exercise VM events/reset, report JSON, and close it. Serial
 smoke tests explicitly choose TCP; they do not claim a real COM/PuTTY session.
 Actual Windows COM validation needs a configured compatible pair.
+
+Execution-control smoke diagnostics require `--smoke-test` and
+`UVM_SIMULATOR_SMOKE_EXECUTION=stop` or `watchdog`. The `stop` mode expects a
+package with infinite startup and emits the real GTK Stop/Reset/Stop signals.
+The `watchdog` mode expects an application that starts a short watchdog and lets
+it expire; it checks timeout, emits Reset, and checks a second timeout. Both keep
+the GTK timer running, report JSON, close the window, and join the execution
+worker. The same watchdog check covers idle expiration after startup returns.
 
 For a diagnostic capture of the actual GTK window, set
 `UVM_SIMULATOR_SCREENSHOT` to a new `.png` path. The host presents the window,

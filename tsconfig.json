@@ -7,7 +7,8 @@
 		"moduleResolution": "Bundler",
 		"paths": {
 			"@uvm/hardware": ["./sdk/hardware/index.ts"],
-			"@uvm/display": ["./sdk/display/index.ts"]
+			"@uvm/display": ["./sdk/display/index.ts"],
+			"@uvm/system": ["./sdk/system/index.ts"]
 		},
 		"jsx": "preserve",
 		"types": [],

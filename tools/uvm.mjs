@@ -29,6 +29,7 @@ function help() {
 build compiles a main.ts entry and imported TSX into bytecode; target defaults to desktop.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
 Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
+Execution has no instruction cap by default; --budget opts into a finite per-command limit.
 firmware links ESP-IDF firmware for the reference board; it does not flash a connected device.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 --assets embedded is the default; external writes compiled RGBA sidecars beside the package in assets/.
@@ -71,7 +72,7 @@ function parse(argv) {
 				if (!/^\d+$/.test(value) || Number(value) > 4095) throw new Error("Widget ID must be an integer from 0 to 4095");
 				options.clicks.push(Number(value));
 			} else if (arg === "--budget") {
-				if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1 || Number(value) > 10000000) throw new Error("Budget must be an integer from 1 to 10000000");
+				if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) throw new Error("Budget must be a positive safe integer");
 				options.budget = Number(value);
 			} else if (arg === "--assets") {
 				if (!["embedded", "external"].includes(value)) throw new Error("Assets must be embedded or external");

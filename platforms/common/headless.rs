@@ -1,14 +1,187 @@
 // uVM shared interpreter/AOT command-line host. Project license not yet selected.
 // Filesystem and process I/O belong to the host, not the execution core.
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 #[path = "asset_files.rs"]
 mod asset_files;
-use uvm_runtime::{error_json, Package, Runtime, DEFAULT_BUDGET, MAX_PACKAGE_BYTES};
+use uvm_runtime::{
+    error_json, ExecutionControl, Package, Runtime, DEFAULT_BUDGET, MAX_PACKAGE_BYTES,
+};
 
 const MAX_COMMAND_BYTES: usize = 1024;
+const MAX_PENDING_COMMANDS: usize = 16;
+
+// Ordinary protocol commands remain ordered, including prebuffered reset/quit.
+// Explicit host-only `interrupt reset|dispose|quit` can stop startup or a callback
+// from the input thread. The reader never borrows VM state or runs application code.
+enum InputRequest {
+    Command(Result<String, String>, Option<ExecutionControl>),
+    Finished(Result<(), String>),
+    Timeout,
+}
+
+struct InputState {
+    pending: VecDeque<Result<String, String>>,
+    urgent: Option<&'static str>,
+    control: ExecutionControl,
+    finished: Option<Result<(), String>>,
+    overflow: bool,
+    closed: bool,
+}
+
+impl InputState {
+    fn push(&mut self, line: Result<String, String>) {
+        let urgent = match line.as_ref().map(|line| line.trim()) {
+            Ok("interrupt reset") => Some("reset"),
+            Ok("interrupt dispose") => Some("dispose"),
+            Ok("interrupt quit") => Some("quit"),
+            _ => None,
+        };
+        if let Some(command) = urgent {
+            self.control.cancel();
+            self.urgent = Some(command);
+            self.pending.clear();
+            self.overflow = false;
+            return;
+        }
+        if self.pending.len() == MAX_PENDING_COMMANDS {
+            self.overflow = true;
+            return;
+        }
+        let line = match line {
+            Ok(line) if line.split_whitespace().next() == Some("interrupt") => {
+                Err("interrupt expects reset, dispose or quit".into())
+            }
+            line => line,
+        };
+        self.pending.push_back(line);
+    }
+
+    fn take(&mut self) -> Option<InputRequest> {
+        let (line, urgent) = if let Some(command) = self.urgent.take() {
+            (Ok(command.to_owned()), true)
+        } else if let Some(line) = self.pending.pop_front() {
+            (line, false)
+        } else if self.overflow {
+            self.overflow = false;
+            return Some(InputRequest::Command(
+                Err(
+                    "console command queue exceeded 16 entries; excess commands were discarded"
+                        .into(),
+                ),
+                None,
+            ));
+        } else {
+            return self.finished.take().map(InputRequest::Finished);
+        };
+        let replace = line
+            .as_ref()
+            .is_ok_and(|line| line.trim() == "reset" || (urgent && line.trim() == "dispose"));
+        let control = if replace {
+            // Publish the new generation while holding the same lock used by
+            // interrupt requests. A later interrupt can cancel this generation
+            // even before Runtime::reset starts; no reset clears that signal.
+            self.control = ExecutionControl::default();
+            Some(self.control.clone())
+        } else {
+            None
+        };
+        Some(InputRequest::Command(line, control))
+    }
+}
+
+struct ConsoleInput {
+    shared: Arc<(Mutex<InputState>, Condvar)>,
+}
+
+impl ConsoleInput {
+    fn start() -> Result<Self, String> {
+        let shared = Arc::new((
+            Mutex::new(InputState {
+                pending: VecDeque::new(),
+                urgent: None,
+                control: ExecutionControl::default(),
+                finished: None,
+                overflow: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let reader = shared.clone();
+        std::thread::Builder::new()
+            .name("uvm-console".into())
+            .spawn(move || {
+                let stdin = io::stdin();
+                let mut input = stdin.lock();
+                loop {
+                    let line = command_line(&mut input);
+                    let mut state = reader.0.lock().unwrap_or_else(|error| error.into_inner());
+                    if state.closed {
+                        break;
+                    }
+                    let finished = match line {
+                        Ok(Some(line)) => {
+                            state.push(line.map_err(str::to_owned));
+                            false
+                        }
+                        Ok(None) => {
+                            state.finished = Some(Ok(()));
+                            true
+                        }
+                        Err(error) => {
+                            state.finished = Some(Err(error.to_string()));
+                            true
+                        }
+                    };
+                    reader.1.notify_one();
+                    if finished {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| format!("cannot start console reader: {error}"))?;
+        Ok(Self { shared })
+    }
+
+    fn control(&self) -> ExecutionControl {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .control
+            .clone()
+    }
+
+    fn next(&self) -> InputRequest {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(request) = state.take() {
+            return request;
+        }
+        state = wake
+            .wait_timeout(state, Duration::from_millis(10))
+            .unwrap_or_else(|error| error.into_inner())
+            .0;
+        state.take().unwrap_or(InputRequest::Timeout)
+    }
+}
+
+impl Drop for ConsoleInput {
+    fn drop(&mut self) {
+        // stdin may still be blocked in a read. This process-scoped reader owns
+        // only its mailbox; process exit releases it, never an application VM.
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closed = true;
+        self.shared.1.notify_one();
+    }
+}
 
 // Consume overlong lines without retaining them or interpreting their suffix.
 fn command_line(reader: &mut impl BufRead) -> io::Result<Option<Result<String, &'static str>>> {
@@ -146,14 +319,29 @@ fn run_file() -> Result<bool, String> {
         output.flush().map_err(|error| error.to_string())?;
         return Ok(false);
     }
+    let input = if options.iterations.is_none() {
+        Some(ConsoleInput::start()?)
+    } else {
+        None
+    };
+    let control = input
+        .as_ref()
+        .map(ConsoleInput::control)
+        .unwrap_or_default();
     execute(
-        Runtime::new(package, options.budget)?,
+        Runtime::new_controlled(package, options.budget, control)?,
         &options,
         "interpreter",
+        input,
     )
 }
 
-fn execute(mut runtime: Runtime, options: &Options, backend: &str) -> Result<bool, String> {
+fn execute(
+    mut runtime: Runtime,
+    options: &Options,
+    backend: &str,
+    input: Option<ConsoleInput>,
+) -> Result<bool, String> {
     if let Some(iterations) = options.iterations {
         if runtime.is_faulted() {
             return Err(format!(
@@ -176,22 +364,43 @@ fn execute(mut runtime: Runtime, options: &Options, backend: &str) -> Result<boo
         let elapsed = start.elapsed().as_nanos();
         // Loading, warmup, snapshot serialization and output are outside the timed region.
         let snapshot = runtime.snapshot_json()?;
-        println!("{{\"type\":\"benchmark\",\"backend\":\"{backend}\",\"iterations\":{iterations},\"warmup\":{},\"elapsedNs\":{elapsed},\"nsPerIteration\":{},\"instructions\":{instructions},\"snapshot\":{snapshot}}}", options.warmup, elapsed as f64 / iterations as f64);
+        println!(
+            "{{\"type\":\"benchmark\",\"backend\":\"{backend}\",\"iterations\":{iterations},\"warmup\":{},\"elapsedNs\":{elapsed},\"nsPerIteration\":{},\"instructions\":{instructions},\"snapshot\":{snapshot}}}",
+            options.warmup,
+            elapsed as f64 / iterations as f64
+        );
         return Ok(false);
     }
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
+    let input = input.ok_or("console reader is unavailable")?;
     let stdout = io::stdout();
     let mut output = stdout.lock();
     writeln!(output, "{}", runtime.snapshot_json()?).map_err(|error| error.to_string())?;
     output.flush().map_err(|error| error.to_string())?;
-    while let Some(line) = command_line(&mut input).map_err(|error| error.to_string())? {
+    loop {
+        let (line, control) = match input.next() {
+            InputRequest::Command(line, control) => (line, control),
+            InputRequest::Finished(result) => {
+                result?;
+                break;
+            }
+            InputRequest::Timeout => {
+                if runtime.poll_system() {
+                    writeln!(output, "{}", runtime.snapshot_json()?)
+                        .map_err(|error| error.to_string())?;
+                    output.flush().map_err(|error| error.to_string())?;
+                }
+                continue;
+            }
+        };
+        if let Some(control) = control {
+            runtime.set_execution_control(control);
+        }
         let reply = match line {
             Ok(command) => match runtime.command(&command) {
                 Some(reply) => reply,
                 None => break,
             },
-            Err(error) => error_json(error),
+            Err(error) => error_json(&error),
         };
         writeln!(output, "{reply}").map_err(|error| error.to_string())?;
         output.flush().map_err(|error| error.to_string())?;
@@ -228,10 +437,20 @@ pub fn embedded_main(
             println!("{}", package.description_json());
             return Ok(false);
         }
+        let input = if options.iterations.is_none() {
+            Some(ConsoleInput::start()?)
+        } else {
+            None
+        };
+        let control = input
+            .as_ref()
+            .map(ConsoleInput::control)
+            .unwrap_or_default();
         execute(
-            Runtime::new_aot(package, options.budget, compiled)?,
+            Runtime::new_aot_controlled(package, options.budget, compiled, control)?,
             &options,
             "llvm-aot",
+            input,
         )
     })());
 }
@@ -239,6 +458,65 @@ pub fn embedded_main(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mailbox() -> InputState {
+        InputState {
+            pending: VecDeque::new(),
+            urgent: None,
+            control: ExecutionControl::default(),
+            finished: None,
+            overflow: false,
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn urgent_commands_cancel_the_published_generation_without_losing_later_interrupts() {
+        let mut input = mailbox();
+        let first = input.control.clone();
+        input.push(Ok("reset\n".into()));
+        assert!(
+            !first.is_cancelled(),
+            "ordinary buffered reset must not cancel startup"
+        );
+        let Some(InputRequest::Command(Ok(command), Some(next))) = input.take() else {
+            panic!("reset must publish a new generation");
+        };
+        assert_eq!(command.trim(), "reset");
+        input.push(Ok("interrupt dispose\n".into()));
+        assert!(
+            next.is_cancelled(),
+            "interrupt before reset starts must not be lost"
+        );
+        let Some(InputRequest::Command(Ok(command), Some(last))) = input.take() else {
+            panic!("urgent disposal must publish a fresh generation");
+        };
+        assert_eq!(command, "dispose");
+        first.cancel();
+        next.cancel();
+        assert!(
+            !last.is_cancelled(),
+            "old cancellation cannot affect the next run"
+        );
+    }
+
+    #[test]
+    fn urgent_recovery_overtakes_a_full_bounded_command_queue() {
+        let mut input = mailbox();
+        for _ in 0..100 {
+            input.push(Ok("snapshot\n".into()));
+        }
+        assert_eq!(input.pending.len(), MAX_PENDING_COMMANDS);
+        assert!(input.overflow);
+        input.push(Ok("interrupt reset\n".into()));
+        assert!(input.control.is_cancelled());
+        assert!(input.pending.is_empty());
+        assert!(!input.overflow);
+        assert!(matches!(
+            input.take(),
+            Some(InputRequest::Command(Ok(_), Some(_)))
+        ));
+    }
 
     #[test]
     fn benchmark_options_are_bounded_and_unambiguous() {

@@ -87,7 +87,7 @@ async function generateProject(directory,tools,native,rustLibrary,object) {
 	const extra=native.needsArduino?`set(EXTRA_COMPONENT_DIRS ${quote(tools.arduino)})\n`:'';
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n`);
 	const lvgl=join(root,'.cache/vendor/lvgl');if(!existsSync(join(lvgl,'lvgl.h')))run(tools.python,[join(root,'platforms/lvgl/setup.py')],{env:tools.env});
-	const sources=[join(root,'platforms/esp32s3/main/uvm_platform.c'),join(root,'platforms/lvgl/native/uvm_lvgl.c'),...await files(join(lvgl,'src')),...native.sources];
+	const sources=[join(root,'platforms/esp32s3/main/uvm_platform.c'),join(root,'platforms/esp32s3/main/uvm_watchdog.c'),join(root,'platforms/lvgl/native/uvm_lvgl.c'),...await files(join(lvgl,'src')),...native.sources];
 	if(native.needsArduino)sources.push(join(root,'platforms/esp32s3/main/arduino_init.cpp'));
 	const includes=[join(root,'platforms/esp32s3/main'),join(root,'platforms/lvgl/native'),lvgl,...native.includeDirectories];
 	const arduino=native.needsArduino?'arduino-esp32 esp_netif':'';
@@ -152,7 +152,10 @@ export async function buildFirmware(options) {
 	const flash=JSON.parse(await readFile(join(build,'flasher_args.json'),'utf8'));
 	const imageArgs=Object.entries(flash.flash_files).flatMap(([address,file])=>[address,resolve(build,file)]);
 	if(assetData.bytes)imageArgs.push('0x310000',join(directory,'assets.bin'));
-	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','qio','--flash_freq','80m','--flash_size','8MB',...imageArgs],{env:tools.env});
+	// Preserve ESP-IDF's boot header: QIO builds intentionally start the ROM
+	// loader in DIO and enable quad transfers later. Every merged segment must
+	// remain byte-identical to the corresponding individual flash artifact.
+	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
 	const manifest={format:'uvm-firmware-v1',target,mode,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:'ESP32-S3-WROOM-1-N8R8 reference wiring',packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:'0x310000',file:'assets.bin'}]:[])],physicalValidation:false};
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);

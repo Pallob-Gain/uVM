@@ -20,6 +20,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Native-library ABI v1](spec/native-library-abi-v1.md) | Trusted registry, borrowed arguments, copied results, errors and per-mount disposal |
 | [Smart Hub showcase](smart-hub-guide.md) | Five-screen 800×480 dashboard, simulated controls, retained visibility, progress, and rounded styles |
 | [Application errors and recovery](error-handling.md) | Restricted throw/catch/finally and Error values, `console.error`, cleanup ordering, fatal traps, visible panic diagnostics, and reset |
+| [Execution, yielding, and watchdogs](system-guide.md) | Unlimited default execution, optional budgets, cooperative yielding, cancellable hosts, and application/automatic watchdog handover |
 | [Images and asset storage](assets-guide.md) | PNG imports, embedded/external builds, Image sizing, lazy loading, and cache limits |
 | [Serial and PuTTY guide](serial-guide.md) | UART source API, Windows COM pairs, native Linux PTYs, driver setup, and optional explicit TCP |
 | [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |

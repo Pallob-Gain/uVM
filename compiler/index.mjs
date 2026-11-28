@@ -483,12 +483,16 @@ class BootstrapCompiler extends Compiler {
 		} catch (error) { this.fail(this.sourceFile, error.message); }
 		return encodePackage(this);
 	}
-	isGpioType(type) { return this.sdk.nativeTypes.has(type.getSymbol()); }
+	isNativeHandleType(type, kind) {
+		const found = this.sdk.nativeTypes.get(type.getSymbol());
+		return found !== undefined && (kind === undefined || found === kind);
+	}
+	isGpioType(type) { return this.isNativeHandleType(type, 'gpio'); }
 	assertValueType(type, node, allowVoid = false) {
 		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
-			this.isErrorType(item) || this.isSerialBufferType(item) || this.isGpioType(item)))
-			this.fail(node, 'Runtime function values require scalars, Error, SerialBuffer, opaque GPIO handles or unknown catch values');
+			this.isErrorType(item) || this.isSerialBufferType(item) || this.isNativeHandleType(item)))
+			this.fail(node, 'Runtime function values require scalars, Error, SerialBuffer, opaque SDK handles or unknown catch values');
 	}
 	assertRuntimeValue(node) { this.assertValueType(this.checker.getTypeAtLocation(node), node); }
 	bindingSymbol(node) {
@@ -502,9 +506,12 @@ class BootstrapCompiler extends Compiler {
 		if (node.arguments.length !== declaration.parameters.length) this.fail(node, 'Runtime calls require exactly one argument per function parameter');
 		const type = this.checker.getTypeAtLocation(node);
 		if (type.flags & ts.TypeFlags.Void) {
-			let owner = node; while (ts.isParenthesizedExpression(owner.parent)) owner = owner.parent;
-			if (!ts.isExpressionStatement(owner.parent) && !(ts.isArrowFunction(owner.parent) && owner.parent.body === owner))
-				this.fail(node, 'Void helper calls can only be expression statements or void callback bodies');
+			let owner = node;
+			while (ts.isParenthesizedExpression(owner.parent) ||
+				(ts.isBinaryExpression(owner.parent) && owner.parent.operatorToken.kind === ts.SyntaxKind.CommaToken)) owner = owner.parent;
+			if (!ts.isExpressionStatement(owner.parent) && !(ts.isArrowFunction(owner.parent) && owner.parent.body === owner) &&
+				!(ts.isForStatement(owner.parent) && (owner.parent.initializer === owner || owner.parent.incrementor === owner)))
+				this.fail(node, 'Void helper calls require an expression statement, for initializer/incrementor, or void callback body');
 		}
 		for (const argument of node.arguments) this.assertRuntimeValue(argument);
 		let callee = this.callableFunctions.get(declaration);
@@ -723,11 +730,12 @@ class BootstrapCompiler extends Compiler {
 	}
 	boundNativeCall(fn, binding, arguments_, node) {
 		if (fn.pure) this.fail(node, 'Reactive bindings cannot call console.log, log, GPIO or UART APIs');
-		if (arguments_.length !== binding.parameters.length) this.fail(node, 'Native call argument count does not match its binding');
-		for (let index = 0; index < arguments_.length; index++) {
+		const projected = binding.options ? this.nativeOptions(fn, binding, arguments_, node) : undefined;
+		if (!binding.options && arguments_.length !== binding.parameters.length) this.fail(node, 'Native call argument count does not match its binding');
+		for (let index = 0; !binding.options && index < arguments_.length; index++) {
 			const argument = arguments_[index], type = binding.parameters[index];
-			if (type === 'gpio') {
-				if (!this.isGpioType(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native GPIO operations require an opaque SDK GPIO handle');
+			if ([...this.sdk.nativeTypes.values()].includes(type)) {
+				if (!this.isNativeHandleType(this.checker.getTypeAtLocation(argument), type)) this.fail(argument, `Native operations require an opaque SDK ${type} handle`);
 			} else if (type === 'buffer') {
 				if (!this.isSerialBufferType(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native buffer parameters require an immutable SerialBuffer');
 			} else fn.assertType(argument, type);
@@ -748,7 +756,39 @@ class BootstrapCompiler extends Compiler {
 			this.nativeImports.push({ name: binding.id, version: binding.version });
 		}
 		this.minimumVersion = Math.max(this.minimumVersion, 9);
-		return fn.call(OP.NATIVE_CALL, index, arguments_, node);
+		return projected ? fn.callValues(OP.NATIVE_CALL, index, projected, node) : fn.call(OP.NATIVE_CALL, index, arguments_, node);
+	}
+	nativeOptions(fn, binding, arguments_, node) {
+		if (arguments_.length !== 1) this.fail(node, 'Native options require exactly one options object');
+		const argument = unwrap(arguments_[0]);
+		if (!ts.isObjectLiteralExpression(argument)) {
+			const value = this.staticValue(argument);
+			this.object(value, argument, binding.options, binding.options);
+			return binding.options.map((key, index) => {
+				if (typeof value[key] !== binding.parameters[index]) this.fail(argument, `Option ${key} requires a ${binding.parameters[index]}`);
+				return fn.loadConstant(value[key], argument);
+			});
+		}
+		const fields = new Map();
+		// Evaluate fields in source order, then arrange registers in ABI order.
+		// This projection never creates or evaluates a general runtime object.
+		for (const property of argument.properties) {
+			if ((!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) ||
+				(!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)))
+				this.fail(property, 'Native options require literal properties without spreads or computed names');
+			const name = property.name.text, index = binding.options.indexOf(name);
+			if (index < 0) this.fail(property, `Unsupported native option ${name}`);
+			if (fields.has(name)) this.fail(property, `Duplicate native option ${name}`);
+			const expression = ts.isPropertyAssignment(property) ? property.initializer :
+				this.checker.getShorthandAssignmentValueSymbol(property)?.valueDeclaration?.name;
+			if (!expression) this.fail(property, 'Unknown shorthand native option');
+			fn.assertType(expression, binding.parameters[index]);
+			fields.set(name, fn.expression(expression));
+		}
+		return binding.options.map(name => {
+			if (!fields.has(name)) this.fail(argument, `Missing native option ${name}`);
+			return fields.get(name);
+		});
 	}
 	staticMethodCall(fn, binding, node) {
 		if (fn.pure) this.fail(node, 'Reactive bindings cannot call console.log, log, GPIO or UART APIs');
@@ -776,7 +816,7 @@ class BootstrapCompiler extends Compiler {
 		if (userCall !== undefined) return userCall;
 		const binding = this.sdk.natives.get(this.bindingSymbol(expression));
 		if (binding) return this.boundNativeCall(fn, binding, [...node.arguments], node);
-		if (ts.isPropertyAccessExpression(expression) && this.isGpioType(this.checker.getTypeAtLocation(expression.expression))) {
+		if (ts.isPropertyAccessExpression(expression) && this.isNativeHandleType(this.checker.getTypeAtLocation(expression.expression))) {
 			const method = this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name));
 			if (method) return this.boundNativeCall(fn, method, [expression.expression, ...node.arguments], node);
 		}
@@ -834,6 +874,7 @@ class FunctionCompiler {
 	scopes = [new Map()];
 	tryDepth = 0;
 	finalizers = [];
+	loops = [];
 	constructor(compiler, name, pure) {
 		this.compiler = compiler; this.pure = pure;
 		if (compiler.functions.length >= 4096) compiler.fail(compiler.sourceFile, 'At most 4096 functions are supported');
@@ -852,6 +893,9 @@ class FunctionCompiler {
 	}
 	call(opcode, target, arguments_, node) {
 		const values = arguments_.map(argument => this.expression(argument));
+		return this.callValues(opcode, target, values, node);
+	}
+	callValues(opcode, target, values, node) {
 		const base = values.length ? this.registers : 0;
 		for (const value of values) this.emit(OP.MOVE, this.register(node), value);
 		const result = this.register(node);
@@ -1016,6 +1060,49 @@ class FunctionCompiler {
 		const value = this.expression(declaration.initializer), register = this.register(declaration); this.emit(OP.MOVE, register, value);
 		this.bind(declaration.name, { register, mutable: !constant });
 	}
+	variables(list) {
+		if (!(list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) this.fail(list, 'Use let or const for local variables');
+		for (const declaration of list.declarations) this.variable(declaration, !!(list.flags & ts.NodeFlags.Const));
+	}
+	discardExpression(node) {
+		node = unwrap(node);
+		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+			this.discardExpression(node.left); this.discardExpression(node.right);
+		} else this.expression(node);
+	}
+	loopJump(loop, kind) {
+		// Only leave finalizers entered inside this loop. A continue within a
+		// loop enclosed by a try must not prematurely run that try's finally.
+		const frame = this.finalizers.length > loop.finalizerDepth ? this.finalizers.at(-1) : undefined;
+		if (!frame) { loop[kind].push(this.emit(OP.JUMP)); return; }
+		let completion = frame.jumps.get(loop[kind]);
+		if (!completion) {
+			completion = { tag: 3 + frame.jumps.size, loop, kind };
+			frame.jumps.set(loop[kind], completion);
+		}
+		this.emit(OP.CONST, frame.kind, this.compiler.constant(completion.tag));
+		frame.exits.push(this.emit(OP.JUMP));
+	}
+	loop(node) {
+		const isFor = ts.isForStatement(node);
+		this.scopes.push(new Map());
+		if (isFor && node.initializer) {
+			if (ts.isVariableDeclarationList(node.initializer)) this.variables(node.initializer);
+			else this.discardExpression(node.initializer);
+		}
+		const start = this.instructions.length, condition = isFor ? node.condition : node.expression;
+		const exit = condition ? this.emit(OP.JUMP_FALSE, this.condition(condition)) : undefined;
+		const loop = { finalizerDepth: this.finalizers.length, breaks: [], continues: [] };
+		this.loops.push(loop);
+		this.statement(node.statement);
+		this.loops.pop();
+		for (const jump of loop.continues) this.patch(jump);
+		if (isFor && node.incrementor) this.discardExpression(node.incrementor);
+		this.emit(OP.JUMP, 0, 0, start);
+		if (exit !== undefined) this.patch(exit);
+		for (const jump of loop.breaks) this.patch(jump);
+		this.scopes.pop();
+	}
 	beginHandler(node, catchRegister) {
 		if (this.tryDepth >= 32) this.fail(node, 'At most 32 nested protected regions are supported');
 		if (this.compiler.handlers.length >= 4096) this.fail(node, 'At most 4096 exception handlers are supported');
@@ -1050,9 +1137,9 @@ class FunctionCompiler {
 		frame.exits.push(this.emit(OP.JUMP));
 	}
 	tryFinally(node) {
-		// Completion tags: 0 = normal, 1 = throw, 2 = return. Initialize both
-		// registers on every entry (including loops), before any exception edge.
-		const frame = { kind: this.loadConstant(0, node), value: this.loadConstant(null, node), exits: [] };
+		// Completion tags: 0 = normal, 1 = throw, 2 = return, 3+ = loop exits.
+		// Initialize both registers on every entry, before any exception edge.
+		const frame = { kind: this.loadConstant(0, node), value: this.loadConstant(null, node), exits: [], jumps: new Map() };
 		const handler = this.beginHandler(node, frame.value);
 		this.finalizers.push(frame);
 		if (node.catchClause) this.tryCatch(node);
@@ -1078,6 +1165,13 @@ class FunctionCompiler {
 		const normal = this.emit(OP.JUMP_FALSE, isReturn);
 		this.returnValue(frame.value);
 		this.patch(normal);
+		for (const { tag, loop, kind } of frame.jumps.values()) {
+			const matches = this.register(node);
+			this.emit(OP.EQ, matches, frame.kind, this.loadConstant(tag, node));
+			const next = this.emit(OP.JUMP_FALSE, matches);
+			this.loopJump(loop, kind);
+			this.patch(next);
+		}
 	}
 	statement(node) {
 		if (ts.isBlock(node)) { this.block(node); return; }
@@ -1095,12 +1189,11 @@ class FunctionCompiler {
 			else this.fail(node, 'try requires a catch or finally clause');
 			return;
 		}
-		if (ts.isExpressionStatement(node)) { this.expression(node.expression); return; }
+		if (ts.isExpressionStatement(node)) { this.discardExpression(node.expression); return; }
 		if (ts.isReturnStatement(node)) { this.returnValue(node.expression ? this.expression(node.expression) : this.loadConstant(null, node)); return; }
 		if (ts.isEmptyStatement(node)) return;
 		if (ts.isVariableStatement(node)) {
-			if (!(node.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) this.fail(node, 'Use let or const for local variables');
-			for (const declaration of node.declarationList.declarations) this.variable(declaration, !!(node.declarationList.flags & ts.NodeFlags.Const));
+			this.variables(node.declarationList);
 			return;
 		}
 		if (ts.isIfStatement(node)) {
@@ -1110,10 +1203,12 @@ class FunctionCompiler {
 			else this.patch(branch);
 			return;
 		}
-		if (ts.isWhileStatement(node)) {
-			const start = this.instructions.length;
-			const condition = this.condition(node.expression), exit = this.emit(OP.JUMP_FALSE, condition);
-			this.statement(node.statement); this.emit(OP.JUMP, 0, 0, start); this.patch(exit); return;
+		if (ts.isForStatement(node) || ts.isWhileStatement(node)) { this.loop(node); return; }
+		if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
+			if (node.label) this.fail(node, 'Labeled break and continue are unsupported');
+			const loop = this.loops.at(-1);
+			if (!loop) this.fail(node, 'break and continue require an enclosing loop');
+			this.loopJump(loop, ts.isBreakStatement(node) ? 'breaks' : 'continues'); return;
 		}
 		this.fail(node, `Unsupported statement: ${ts.SyntaxKind[node.kind]}`);
 	}

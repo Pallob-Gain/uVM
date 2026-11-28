@@ -10,7 +10,7 @@ export class BindingRegistry {
 	resources = new Map();
 	methods = new Map();
 	callbacks = new Map();
-	nativeTypes = new Set();
+	nativeTypes = new Map();
 	nativeSources = new Set();
 	records = Object.create(null);
 	#issued = new WeakMap();
@@ -29,12 +29,19 @@ export class BindingRegistry {
 			return { type: type.getSymbol(), member: type.getProperty(descriptor.member) };
 		};
 		for (const binding of natives) {
+			if (binding.options && (!Array.isArray(binding.options) || binding.options.length !== binding.parameters.length ||
+				binding.options.some(key => typeof key !== 'string') || new Set(binding.options).size !== binding.options.length))
+				throw new Error('Native options projection must name one unique field for each parameter');
 			this.nativeSources.add(path.resolve(binding.source));
 			const symbol = exported(binding);
 			if (symbol) this.natives.set(symbol, binding);
 			for (const descriptor of binding.methods ?? []) {
 				const found = member(descriptor);
-				if (found.type) this.nativeTypes.add(found.type);
+				if (found.type) {
+					const kind = binding.parameters[0], existing = this.nativeTypes.get(found.type);
+					if (!kind || (existing && existing !== kind)) throw new Error('Conflicting native handle type declaration');
+					this.nativeTypes.set(found.type, kind);
+				}
 				if (found.member) this.nativeMethods.set(found.member, binding);
 			}
 		}

@@ -257,9 +257,11 @@ fn decode_assets(reply: &Value) -> Result<BTreeMap<usize, Asset>, String> {
     if reply["type"] != "asset-index" {
         return Err("Expected metadata-only asset index".into());
     }
-    let records = reply["assets"]
-        .as_array()
-        .ok_or("Assets must be an array")?;
+    decode_asset_records(&reply["assets"])
+}
+
+fn decode_asset_records(records: &Value) -> Result<BTreeMap<usize, Asset>, String> {
+    let records = records.as_array().ok_or("Assets must be an array")?;
     if records.len() > 128 {
         return Err("Too many image assets".into());
     }
@@ -328,11 +330,30 @@ impl Renderer {
     }
 
     pub fn with_cache_budget(assets: &Value, cache_bytes: usize) -> Result<Self, String> {
+        Self::with_decoded_assets(decode_assets(assets)?, cache_bytes)
+    }
+
+    /// Initialize from a runtime snapshot's metadata. Asset pixels remain lazy;
+    /// the snapshot's `assets` array is not an `asset-index` protocol response.
+    pub fn from_snapshot_with_cache_budget(
+        snapshot: &Value,
+        cache_bytes: usize,
+    ) -> Result<Self, String> {
+        if snapshot["type"] != "snapshot" {
+            return Err("Expected runtime snapshot".into());
+        }
+        Self::with_decoded_assets(decode_asset_records(&snapshot["assets"])?, cache_bytes)
+    }
+
+    fn with_decoded_assets(
+        assets: BTreeMap<usize, Asset>,
+        cache_bytes: usize,
+    ) -> Result<Self, String> {
         if !(1..=MAX_CACHE_BYTES).contains(&cache_bytes) {
             return Err("Image cache must be nonzero and at most 64 MiB".into());
         }
         Ok(Self {
-            assets: decode_assets(assets)?,
+            assets,
             nodes: Vec::new(),
             textures: BTreeMap::new(),
             cache_bytes,

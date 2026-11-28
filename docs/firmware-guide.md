@@ -90,6 +90,42 @@ ESP image checksum/hash, package identity, and merged flash offsets. External
 resource payloads are checked against the compiled package CRCs. The report
 explicitly records that physical execution has not been tested.
 
+## Upload an existing build
+
+After building, select the generated firmware directory and the connected board's port:
+
+```powershell
+npm.cmd run upload:binary -- --directory out/firmware-device --port COM45
+```
+
+`--directory` accepts relative or absolute paths; `--dir` is an alias. Quote paths
+that contain spaces:
+
+```powershell
+npm.cmd run upload:binary -- --directory "E:\Software projects\Other projects\uVM\out\firmware-device" --port COM45
+```
+
+The positional form, `npm.cmd run upload:binary -- out/counter-firmware --port COM45`,
+also works. Omitting the directory uses `out/firmware-device`. Select the whole
+generated build directory, including `firmware.json`, the ELF, package, native
+metadata, bootloader, partition table and optional assets; a folder containing
+only a copied `firmware.bin` is insufficient for validation. Add
+`--dry-run` to validate artifacts and print the planned command without opening
+a serial port. `--baud 115200` selects a slower upload if the default 460800 baud
+is unreliable. Linux serial paths such as `/dev/ttyACM0` are also accepted.
+
+`npm.cmd run upload:firmware` is the project shortcut configured in `package.json`
+for `out/firmware-device` on COM45. Use `upload:binary` to select another directory
+or port without duplicating the shortcut's options.
+
+Upload validates the linked firmware and each flash segment, checks that the
+selected device is an ESP32-S3 with at least 8 MiB flash, and writes the bootloader,
+partition table, application and optional external assets at their declared
+offsets. It preserves unlisted regions such as NVS rather than writing the padded
+merged image or erasing the entire flash. Esptool verifies each write and resets
+the board afterward. Close other serial monitors first. The upload command does
+not rebuild the project; ordinary builds still never flash a device.
+
 ## Physical wiring and interaction
 
 | Function | Reference pins/configuration |
@@ -147,6 +183,12 @@ cases the runtime loads one verified asset on demand, checks its length/checksum
 and the LVGL renderer maintains a bounded 1 MiB pixel cache. It does not preload
 all resource pixels into RAM. Compiler input PNG paths are never read on-device.
 
+The firmware initializes LVGL from the runtime snapshot's asset metadata.
+`Expected metadata-only asset index` in older firmware indicates that the host
+passed the metadata array in the wrong format; that error occurs before any
+flash asset read. Rebuild and upload the corrected firmware. Missing or corrupted
+flash resources instead fail during the bounded asset read or checksum check.
+
 The verified TFT_eSPI integration uses Arduino-ESP32 3.3.0 and TFT_eSPI 2.5.43:
 
 ```sh
@@ -161,6 +203,33 @@ source. The TFT recipe selects Arduino's SPI implementation and reference pin
 definitions, owns a display object, and closes its SPI controller/pins during
 cleanup. An application cannot assign those pins to another resource or combine
 TFT_eSPI with an LVGL display using the same display hardware.
+
+## Execution and watchdog control
+
+Firmware has no default total instruction cap. ESP-IDF's automatic task watchdog
+remains enabled with the reference profile's default timeout. Execute
+`watchdog.start({ timeoutMs })` from `@uvm/system` to take over monitoring with an
+explicitly fed application subscription. `feed()` reports progress; `stop()`,
+reset, disposal, and normal runtime panic cleanup restore automatic idle-task
+monitoring. Hardware watchdog expiry invokes ESP-IDF panic independently of the
+VM, so application `finally` cleanup is not guaranteed on timeout.
+
+`scheduler.yield()` drains bounded pending UART output, polls bounded USB console
+input, and blocks for one FreeRTOS tick without feeding the application watchdog.
+Reset/dispose/reboot received during a yield cancel execution at a VM boundary;
+application callbacks and display/binding updates still complete serially. A
+non-yielding loop can prevent USB command processing until completion or a
+watchdog timeout. Boot/interrupt watchdog configuration remains separate.
+
+```sh
+node tools/uvm.mjs build examples/system/main.ts --target uvm-esp32s3-reference -o out/system.uvm
+node tools/uvm.mjs firmware out/system.uvm -o out/system-device
+```
+
+These commands build firmware and do not flash a device. uVM owns the shared
+task-watchdog timeout/panic policy; native libraries may keep their own
+subscriptions but must coordinate policy changes with the platform. See the
+[system guide](system-guide.md) for timeout bounds and desktop behavior.
 
 Other libraries can use the native binding generator and explicit recipes.
 Supported signatures, dependencies, platform adapters, and cleanup still need to

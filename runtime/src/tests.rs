@@ -132,7 +132,7 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
                 u32_bytes(&mut payload, value.len());
                 payload.extend_from_slice(value.as_bytes());
             }
-            Value::Error(_) | Value::Buffer(_) | Value::Gpio(_) => {
+            Value::Error(_) | Value::Buffer(_) | Value::Gpio(_) | Value::Watchdog(_) => {
                 panic!("Object values cannot appear in the constant pool")
             }
         }

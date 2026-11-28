@@ -20,7 +20,8 @@ fn data_package() -> Package {
 fn mount(package: &Package) -> Runtime {
     Runtime::new(
         Package::from_bytes(&encode(package)).unwrap(),
-        DEFAULT_BUDGET,
+        // Some callback fixtures deliberately loop forever to exercise cleanup.
+        100_000,
     )
     .unwrap()
 }

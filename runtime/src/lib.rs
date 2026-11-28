@@ -11,7 +11,9 @@ mod execution;
 mod hardware;
 pub mod native;
 pub mod platform;
+mod system;
 use hardware::Hardware;
+pub use system::ExecutionControl;
 mod assets;
 use assets::Assets;
 pub use assets::{
@@ -23,7 +25,8 @@ pub const MAX_PACKAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_EXECUTABLE_BYTES: usize = 1024 * 1024;
 pub const MAX_STRING_BYTES: usize = 65536;
 pub const MAX_STRING_STORAGE_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_BUDGET: u64 = 100000;
+/// Zero disables the optional instruction budget. Memory and stack limits remain.
+pub const DEFAULT_BUDGET: u64 = 0;
 pub const MAX_SERIAL_CHUNK_BYTES: usize = 256;
 pub const MAX_SERIAL_RX_BYTES: usize = 4096;
 pub const MAX_SERIAL_TX_BYTES: usize = 65536;
@@ -45,6 +48,7 @@ enum Value {
     Error(Rc<ErrorValue>),
     Buffer(Rc<[u8]>),
     Gpio(Rc<native::GpioHandle>),
+    Watchdog(Rc<system::WatchdogHandle>),
 }
 
 impl PartialEq for Value {
@@ -57,6 +61,7 @@ impl PartialEq for Value {
             (Self::Error(a), Self::Error(b)) => Rc::ptr_eq(a, b),
             (Self::Buffer(a), Self::Buffer(b)) => Rc::ptr_eq(a, b),
             (Self::Gpio(a), Self::Gpio(b)) => Rc::ptr_eq(a, b),
+            (Self::Watchdog(a), Self::Watchdog(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -92,6 +97,7 @@ impl Value {
     fn display(&self) -> String {
         match self {
             Self::Gpio(handle) => handle.display(),
+            Self::Watchdog(_) => "<Watchdog>".into(),
             Self::Null => "null".into(),
             Self::Bool(value) => value.to_string(),
             Self::String(value) => value.clone(),
@@ -1214,10 +1220,12 @@ struct Metrics {
 struct SerialState {
     rx: VecDeque<u8>,
     tx: Vec<u8>,
+    committed: usize,
 }
 
 #[derive(Default)]
 struct NativeState {
+    system: system::SystemState,
     platform: Option<platform::SharedHardware>,
     gpio_pins: Vec<u16>,
     external_states: native::ExternalState,
@@ -1227,6 +1235,7 @@ struct NativeState {
     log_levels: Vec<&'static str>,
     log_bytes: usize,
     serial: Vec<SerialState>,
+    serial_ports: Vec<u8>,
     serial_tx_bytes: usize,
     serial_data: Option<Rc<[u8]>>,
 }
@@ -1359,6 +1368,7 @@ pub struct Runtime {
     compiled: Option<aot::CompiledProgram>,
     platform: Option<platform::SharedHardware>,
     budget: u64,
+    control: ExecutionControl,
     states: Vec<Value>,
     widgets: Vec<Widget>,
     dependencies: Vec<Vec<u64>>,
@@ -1382,14 +1392,32 @@ impl Runtime {
         self.read_asset(id)
     }
     pub fn new(package: Package, budget: u64) -> Result<Self> {
-        Self::mount(package, budget, None, None)
+        Self::new_controlled(package, budget, ExecutionControl::default())
+    }
+
+    /// Construct and execute on an owned worker, with out-of-thread cancellation.
+    pub fn new_controlled(
+        package: Package,
+        budget: u64,
+        control: ExecutionControl,
+    ) -> Result<Self> {
+        Self::mount(package, budget, None, None, control)
     }
 
     /// Execute statically linked native functions for this verified package.
     /// The unsafe CompiledProgram constructor establishes the native ABI contract.
     pub fn new_aot(package: Package, budget: u64, compiled: aot::CompiledProgram) -> Result<Self> {
+        Self::new_aot_controlled(package, budget, compiled, ExecutionControl::default())
+    }
+
+    pub fn new_aot_controlled(
+        package: Package,
+        budget: u64,
+        compiled: aot::CompiledProgram,
+        control: ExecutionControl,
+    ) -> Result<Self> {
         compiled.validate(&package)?;
-        Self::mount(package, budget, Some(compiled), None)
+        Self::mount(package, budget, Some(compiled), None, control)
     }
 
     /// Mount a package with physical hardware. Simulator mounts use `new`/`new_aot`.
@@ -1398,6 +1426,22 @@ impl Runtime {
         budget: u64,
         compiled: Option<aot::CompiledProgram>,
         hardware: Box<dyn platform::PlatformHardware>,
+    ) -> Result<Self> {
+        Self::new_platform_controlled(
+            package,
+            budget,
+            compiled,
+            hardware,
+            ExecutionControl::default(),
+        )
+    }
+
+    pub fn new_platform_controlled(
+        package: Package,
+        budget: u64,
+        compiled: Option<aot::CompiledProgram>,
+        hardware: Box<dyn platform::PlatformHardware>,
+        control: ExecutionControl,
     ) -> Result<Self> {
         if let Some(program) = &compiled {
             program.validate(&package)?;
@@ -1410,6 +1454,7 @@ impl Runtime {
             budget,
             compiled,
             Some(Rc::new(std::cell::RefCell::new(hardware))),
+            control,
         )
     }
 
@@ -1418,15 +1463,14 @@ impl Runtime {
         budget: u64,
         compiled: Option<aot::CompiledProgram>,
         platform: Option<platform::SharedHardware>,
+        control: ExecutionControl,
     ) -> Result<Self> {
-        if budget == 0 {
-            return Err("instruction budget must be positive".into());
-        }
         let mut runtime = Self {
             package,
             compiled,
             platform,
             budget,
+            control,
             states: Vec::new(),
             widgets: Vec::new(),
             dependencies: Vec::new(),
@@ -1440,6 +1484,26 @@ impl Runtime {
         };
         runtime.reset();
         Ok(runtime)
+    }
+
+    /// Replace the cancellation generation only on the execution owner while
+    /// idle, immediately before reset. The previous watchdog is disposed first.
+    pub fn set_execution_control(&mut self, control: ExecutionControl) {
+        self.release();
+        self.control = control.clone();
+        self.native.system = system::SystemState::with_control(control);
+    }
+
+    /// Poll between commands so an armed watchdog also expires while idle.
+    /// Returns true only when this call transitions the application to a fault.
+    pub fn poll_system(&mut self) -> bool {
+        if !self.disposed && !self.faulted {
+            if let Some(error) = self.control.failure() {
+                self.platform_failure(error.into(), "system");
+                return true;
+            }
+        }
+        false
     }
 
     pub fn is_faulted(&self) -> bool {
@@ -1500,6 +1564,7 @@ impl Runtime {
         self.native.log_bytes = 0;
         for serial in &mut self.native.serial {
             serial.tx.clear();
+            serial.committed = 0;
         }
         self.native.serial_tx_bytes = 0;
         self.native.serial_data = None;
@@ -1534,6 +1599,8 @@ impl Runtime {
 
     fn reset(&mut self) {
         self.release();
+        self.control.clear_watchdog();
+        self.native.system = system::SystemState::with_control(self.control.clone());
         self.clear_command();
         self.faulted = false;
         self.failure = None;
@@ -1573,6 +1640,7 @@ impl Runtime {
                 .iter()
                 .map(|_| SerialState::default())
                 .collect();
+            self.native.serial_ports = hardware.uarts.iter().map(|uart| uart.port).collect();
             if let Some(platform) = &self.platform {
                 self.native.platform = Some(platform.clone());
                 let configured = platform.borrow_mut().configure(hardware);
@@ -1618,21 +1686,7 @@ impl Runtime {
     }
 
     fn commit_platform_serial(&mut self) -> Result<()> {
-        let Some(platform) = &self.native.platform else {
-            return Ok(());
-        };
-        let hardware = self
-            .package
-            .hardware
-            .as_ref()
-            .ok_or("platform wiring is unavailable")?;
-        let mut platform = platform.borrow_mut();
-        for (uart, serial) in hardware.uarts.iter().zip(&self.native.serial) {
-            if !serial.tx.is_empty() {
-                platform.serial_write(uart.port, &serial.tx)?;
-            }
-        }
-        Ok(())
+        self.native.commit_serial()
     }
 
     fn flush(&mut self, changed: Option<&[u64]>) -> std::result::Result<(), ExecutionFailure> {
@@ -2017,6 +2071,7 @@ impl Runtime {
 
     /// None means quit. All other inputs produce exactly one JSON reply.
     pub fn command(&mut self, command: &str) -> Option<String> {
+        self.poll_system();
         if command.trim() == "assets" {
             return Some(self.package.assets_json());
         }

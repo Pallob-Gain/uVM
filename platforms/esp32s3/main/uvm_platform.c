@@ -170,6 +170,10 @@ int32_t uvm_console_read(uint8_t *bytes, uint32_t length) {
     return length <= 256 ? usb_serial_jtag_read_bytes(bytes, length, 0) : -1;
 }
 void uvm_delay(uint32_t milliseconds) { vTaskDelay(pdMS_TO_TICKS(milliseconds)); }
+/* A bare taskYIELD() can immediately reschedule this task ahead of idle work.
+ * Blocking for one complete tick allows lower-priority tasks to make progress.
+ * This deliberately does not feed the application watchdog. */
+void uvm_scheduler_yield(void) { vTaskDelay(1); }
 void uvm_reboot(void) { esp_restart(); }
 
 #ifdef UVM_WITH_ARDUINO

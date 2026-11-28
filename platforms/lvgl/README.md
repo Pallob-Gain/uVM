@@ -20,7 +20,7 @@ The `external-native` feature is for ESP-IDF builds whose CMake component suppli
 The bridge maps Views to LVGL objects, Text to labels, Buttons to buttons with labels, Images to image widgets, and Progress to bars/arcs with percentage labels. Rust computes the established uVM row/column/flex layout and supplies logical rectangles. LVGL performs all application drawing, text rasterization, compositing, and image scaling. Object identities survive reactive text/value/visibility updates. A changed tree or reset rebuilds the retained objects.
 
 ```rust,ignore
-let mut renderer = uvm_lvgl::Renderer::with_cache_budget(&asset_index, 1024 * 1024)?;
+let mut renderer = uvm_lvgl::Renderer::from_snapshot_with_cache_budget(&snapshot, 1024 * 1024)?;
 renderer.set_pixel_format(uvm_lvgl::PixelFormat::Rgb565);
 renderer.sync(&snapshot)?;
 renderer.render(width, height, true,
@@ -29,6 +29,8 @@ renderer.render(width, height, true,
 // Forward a confirmed pointer release to the VM using this stable widget ID.
 let clicked = renderer.hit_test(x, y);
 ```
+
+`from_snapshot_with_cache_budget` accepts the complete runtime snapshot and validates its asset metadata without loading pixels. Hosts with a separate `{"type":"asset-index","assets":[...]}` response can use `with_cache_budget` instead. A snapshot's raw `assets` array is not that response envelope; passing it to `with_cache_budget` is rejected before any image read.
 
 `Area` coordinates are inclusive. Flush bytes are packed rows of native-endian RGB565 or opaque BGRA8888. The callback must consume or copy them synchronously; they belong to LVGL and are reused after return. A bus driver that starts asynchronous DMA must wait for completion before returning. The bridge calls `lv_display_flush_ready` afterward. The native ABI is declared in [uvm_lvgl.h](native/uvm_lvgl.h).
 
@@ -49,3 +51,5 @@ The image budget is not a total heap limit. Widget/style storage, text, transien
 ## Validation
 
 Shared Rust tests exercise actual LVGL pixels, text changes, native RGB565 partial flushes, layout/input, lazy images, and cache failures. The compiled simulator integration suite navigates all Smart Hub pages and counter/GPIO callbacks through real compiled packages. `npm run test:gui` opens, interacts with, resets, and closes nine GTK simulator scenarios; each report identifies `renderer: "lvgl-9.2.2"`.
+
+Compiled firmware snapshot tests cover embedded, external and absent image assets. They initialize the same snapshot-based renderer entry point as the device host, verify that metadata initialization does not read pixels, render RGB565 output, and check cached image reuse and reset behavior.

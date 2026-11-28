@@ -8,6 +8,8 @@ use uvm_runtime::{MAX_PACKAGE_BYTES, MAX_SERIAL_TX_BYTES, Package, Runtime};
 
 #[path = "../../common/asset_files.rs"]
 mod asset_files;
+#[path = "worker.rs"]
+mod worker;
 
 pub const MAX_LOG_LINES: usize = 256;
 pub const MAX_LOG_CHARS: usize = 65536;
@@ -34,7 +36,9 @@ pub struct LogEntry {
 }
 
 pub struct Session {
-    runtime: Runtime,
+    runtime: Option<Runtime>,
+    worker: Option<worker::Worker>,
+    asset_package: Option<Package>,
     pub snapshot: Value,
     pub description: Value,
     pub assets: Value,
@@ -45,22 +49,7 @@ pub struct Session {
 
 impl Session {
     pub fn load(path: &Path, budget: u64) -> Result<Self, String> {
-        if !(1..=10_000_000).contains(&budget) {
-            return Err("Budget must be from 1 to 10000000".into());
-        }
-        // Reject devices/FIFOs before opening; a package must be a regular file.
-        let metadata =
-            std::fs::metadata(path).map_err(|error| format!("Cannot inspect package: {error}"))?;
-        if !metadata.is_file() || metadata.len() > MAX_PACKAGE_BYTES as u64 {
-            return Err("Package must be a regular file no larger than 8 MiB".into());
-        }
-        let file = File::open(path).map_err(|error| format!("Cannot open package: {error}"))?;
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
-        if !metadata.is_file() || metadata.len() > MAX_PACKAGE_BYTES as u64 {
-            return Err("Package must be a regular file no larger than 8 MiB".into());
-        }
-        let mut package = Package::from_reader(BufReader::new(file))?;
-        package.set_asset_source(Box::new(asset_files::AssetFiles::new(path)?));
+        let package = load_package(path)?;
         let description: Value =
             serde_json::from_str(&package.description_json()).map_err(|error| error.to_string())?;
         let assets = json!({"type":"asset-index", "assets": description["assets"]});
@@ -68,7 +57,9 @@ impl Session {
         let snapshot =
             serde_json::from_str(&runtime.snapshot_json()?).map_err(|error| error.to_string())?;
         let mut session = Self {
-            runtime,
+            runtime: Some(runtime),
+            worker: None,
+            asset_package: None,
             snapshot: Value::Null,
             description,
             assets,
@@ -78,6 +69,59 @@ impl Session {
         };
         session.accept(snapshot)?;
         Ok(session)
+    }
+
+    /// Open immutable metadata on the UI thread; application code starts only
+    /// on its worker. Even an infinite startup cannot block opening the window.
+    pub fn load_async(path: &Path, budget: u64) -> Result<Self, String> {
+        let package = load_package(path)?;
+        let metadata = package.description_json();
+        let description: Value =
+            serde_json::from_str(&metadata).map_err(|error| error.to_string())?;
+        let assets = json!({"type":"asset-index", "assets": description["assets"]});
+        let snapshot = json!({"type":"snapshot", "application":description["application"],
+            "assets":description["assets"], "states":[], "widgets":[], "updates":[],
+            "gpio":[], "serial":[], "serialTx":[], "logs":[], "logLevels":[],
+            "faulted":false, "disposed":false, "failure":null, "metrics":{}});
+        let worker = worker::Worker::start(path.to_owned(), budget, metadata)?;
+        Ok(Self {
+            runtime: None,
+            worker: Some(worker),
+            asset_package: Some(package),
+            snapshot,
+            description,
+            assets,
+            logs: VecDeque::new(),
+            pending_tx: Vec::new(),
+            log_chars: 0,
+        })
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.worker.as_ref().is_some_and(worker::Worker::busy)
+    }
+
+    /// Accept at most one completed command; never wait for application code.
+    pub fn poll(&mut self) -> Result<Option<String>, String> {
+        let Some(worker) = &mut self.worker else {
+            return Ok(None);
+        };
+        let Some(reply) = worker.poll()? else {
+            return Ok(None);
+        };
+        let value: Value =
+            serde_json::from_str(&reply.result?).map_err(|error| error.to_string())?;
+        self.accept_reply(value)?;
+        Ok(Some(reply.command))
+    }
+
+    pub fn close(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.close();
+        }
+        if let Some(runtime) = &mut self.runtime {
+            runtime.command("dispose");
+        }
     }
 
     pub fn command(&mut self, command: &str) -> Result<(), String> {
@@ -91,20 +135,34 @@ impl Session {
         if command == "assets" {
             return Ok(());
         }
+        if let Some(worker) = &mut self.worker {
+            worker.command(command)?;
+            if command == "reset" {
+                self.clear_logs();
+                self.pending_tx.clear();
+            }
+            return Ok(());
+        }
         let reply = self
             .runtime
+            .as_mut()
+            .ok_or("Runtime session ended")?
             .command(command)
             .ok_or("Runtime session ended")?;
         let reply: Value = serde_json::from_str(&reply).map_err(|error| error.to_string())?;
+        if command == "reset" {
+            self.clear_logs();
+            self.pending_tx.clear();
+        }
+        self.accept_reply(reply)
+    }
+
+    fn accept_reply(&mut self, reply: Value) -> Result<(), String> {
         if reply["type"] == "error" {
             return Err(reply["message"]
                 .as_str()
                 .unwrap_or("Runtime rejected command")
                 .into());
-        }
-        if command == "reset" {
-            self.clear_logs();
-            self.pending_tx.clear();
         }
         self.accept(reply)
     }
@@ -121,7 +179,14 @@ impl Session {
     /// Read one verified image on demand without executing a command or replaying
     /// logs/serial output. The caller owns and releases this short-lived buffer.
     pub fn load_asset(&self, id: usize) -> Result<Vec<u8>, String> {
-        self.runtime.read_asset(id)
+        if let Some(package) = &self.asset_package {
+            package.read_asset(id)
+        } else {
+            self.runtime
+                .as_ref()
+                .ok_or("Runtime session ended")?
+                .read_asset(id)
+        }
     }
     pub fn clear_logs(&mut self) {
         self.logs.clear();
@@ -248,6 +313,24 @@ impl Session {
     }
 }
 
+fn load_package(path: &Path) -> Result<Package, String> {
+    // Reject devices/FIFOs before opening; reads retain pixels in the file and
+    // use the normal bounded, checksummed one-image path only when requested.
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("Cannot inspect package: {error}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_PACKAGE_BYTES as u64 {
+        return Err("Package must be a regular file no larger than 8 MiB".into());
+    }
+    let file = File::open(path).map_err(|error| format!("Cannot open package: {error}"))?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_PACKAGE_BYTES as u64 {
+        return Err("Package must be a regular file no larger than 8 MiB".into());
+    }
+    let mut package = Package::from_reader(BufReader::new(file))?;
+    package.set_asset_source(Box::new(asset_files::AssetFiles::new(path)?));
+    Ok(package)
+}
+
 fn decode_tx(snapshot: &Value) -> Result<Vec<(u8, Vec<u8>)>, String> {
     let records = snapshot["serialTx"]
         .as_array()
@@ -286,6 +369,124 @@ fn decode_tx(snapshot: &Value) -> Result<Vec<(u8, Vec<u8>)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct WorkerFixture(std::path::PathBuf);
+    impl WorkerFixture {
+        fn new(infinite: bool) -> Self {
+            // A complete UVM2 startup fixture, encoded without a compiler or
+            // installed Node dependency. Infinite code has only JUMP 0.
+            let mut payload = Vec::new();
+            let word = |out: &mut Vec<u8>, value: u16| out.extend(value.to_le_bytes());
+            let string = |out: &mut Vec<u8>, value: &str| {
+                out.extend((value.len() as u32).to_le_bytes());
+                out.extend(value.as_bytes());
+            };
+            word(&mut payload, 2);
+            payload.push(0);
+            payload.push(3);
+            string(&mut payload, "startup");
+            word(&mut payload, 0); // states
+            word(&mut payload, 1); // functions
+            word(&mut payload, 1); // name
+            word(&mut payload, 1); // registers
+            payload.extend((if infinite { 1u32 } else { 2u32 }).to_le_bytes());
+            if infinite {
+                payload.extend([14, 0, 0, 0, 0, 0, 0, 0]);
+            } else {
+                payload.extend([0, 0, 0, 0, 0, 0, 0, 0]);
+                payload.extend([16, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            for _ in 0..4 {
+                word(&mut payload, 0);
+            } // widgets, bindings, events, startup
+            string(&mut payload, "desktop");
+            string(&mut payload, "desktop");
+            string(&mut payload, "1");
+            word(&mut payload, 0); // buses
+            word(&mut payload, 0); // GPIO
+            payload.push(0); // no display
+            let mut crc = u32::MAX;
+            for byte in &payload {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            let mut binary = b"UVM2".to_vec();
+            word(&mut binary, 2);
+            word(&mut binary, 2);
+            binary.extend((payload.len() as u32).to_le_bytes());
+            binary.extend((!crc).to_le_bytes());
+            binary.extend(payload);
+            Package::from_bytes(&binary).unwrap();
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "uvm-worker-{}-{}.uvm",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, binary).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for WorkerFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn wait_for_worker(session: &mut Session) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.is_busy() {
+            session.poll().unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "Worker did not respond to cancellation"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn execution_worker_opens_and_stops_infinite_startup_without_blocking_ui() {
+        let fixture = WorkerFixture::new(true);
+        let mut session = Session::load_async(&fixture.0, 0).unwrap();
+        assert!(session.is_busy());
+        assert_eq!(session.description["application"]["chip"], "desktop");
+        session.command("dispose").unwrap();
+        wait_for_worker(&mut session);
+        assert!(session.is_disposed());
+        // Reset uses a fresh token; stopping it immediately must not resurrect
+        // an earlier reset/startup reply or clear the newer cancellation.
+        for _ in 0..16 {
+            session.command("reset").unwrap();
+        }
+        session.command("dispose").unwrap();
+        wait_for_worker(&mut session);
+        assert!(session.is_disposed());
+        session.command("reset").unwrap();
+        session.close();
+    }
+
+    #[test]
+    fn execution_worker_reset_reuses_package_and_clears_only_its_old_control() {
+        let fixture = WorkerFixture::new(false);
+        let mut session = Session::load_async(&fixture.0, 0).unwrap();
+        wait_for_worker(&mut session);
+        assert!(!session.is_faulted());
+        assert!(!session.is_disposed());
+        let initial = session.snapshot.clone();
+        session.command("dispose").unwrap();
+        wait_for_worker(&mut session);
+        assert!(session.is_disposed());
+        // Reset must not reload a modified/replaced input file.
+        std::fs::write(&fixture.0, b"no longer a package").unwrap();
+        session.command("reset").unwrap();
+        wait_for_worker(&mut session);
+        assert_eq!(session.snapshot, initial);
+        session.close();
+    }
 
     fn session() -> Session {
         // Minimal verified UVM3: console.log("boot"); UART1.write("hello").
@@ -306,7 +507,9 @@ mod tests {
         let runtime = Runtime::new(package, uvm_runtime::DEFAULT_BUDGET).unwrap();
         let snapshot = serde_json::from_str(&runtime.snapshot_json().unwrap()).unwrap();
         let mut session = Session {
-            runtime,
+            runtime: Some(runtime),
+            worker: None,
+            asset_package: None,
             snapshot: Value::Null,
             description,
             assets,

@@ -125,6 +125,96 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			assert.deepEqual(result.replies[0].logs, ['leaf finally', 'middle true', 'middle finally', 'outer Error: original', 'outer finally', 'Error: replacement', 'last']);
 		});
 
+		await t.test('for loops in helpers preserve continue increments and nearest-loop breaks at O0 and O2', async () => {
+			const binary = compileSource(`
+				function total(n:number):number {
+					let value=0;
+					for(let i=0;i<n;i++) {
+						if(i===1)continue;
+						if(i===5)break;
+						value+=i;
+					}
+					return value;
+				}
+				function nested():number {
+					let value=0;
+					for(let i=0;i<3;i++) {
+						let j=0;
+						while(true) { j++; if(j===1)continue; value+=i+j; break; }
+					}
+					return value;
+				}
+				console.log(total(10),nested());
+				let i=0;for(;;){i++;if(i<3)continue;break;}console.log(i);
+			`, { fileName: join(directory, 'loops.ts') });
+			for (const opt of ['0', '2']) {
+				const result = equal(await compile(binary, opt), ['reset']);
+				assert.equal(result.status, 0);
+				assert.deepEqual(result.replies[0].logs, ['9 9', '3']);
+			}
+		});
+
+		await t.test('loop exits unwind finalizers and replace pending completions identically', async () => {
+			const binary = compileSource(`
+				function cleanup():number {
+					for(let i=0;i<3;i++) {
+						try { try { if(i===0)continue; break; } finally { console.log('inner',i); } }
+						finally { console.log('outer',i); }
+					}
+					return 7;
+				}
+				function replaceReturn():number {
+					for(let i=0;i<3;i++) { try { return 10; } finally { if(i<2)continue; break; } }
+					return 20;
+				}
+				function retainReturn():number {
+					try { return 42; } finally { for(let i=0;i<3;i++) { if(i===0)continue; break; } }
+				}
+				console.log(cleanup(),replaceReturn(),retainReturn());
+				for(;;) { try { throw 'discarded'; } finally { break; } }
+				console.log('throw replaced');
+				try { for(let i=0;i<2;i++) { try { continue; } finally { throw 'replacement'; } } }
+				catch(error) { console.log(error); }
+			`, { fileName: join(directory, 'loop-finally.ts') });
+			const result = equal(await compile(binary), ['reset']);
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs,
+				['inner 0', 'outer 0', 'inner 1', 'outer 1', '7 20 42', 'throw replaced', 'replacement']);
+		});
+
+		await t.test('unlimited startup, optional yielding and watchdog ownership match native execution', async () => {
+			const binary = compileSource(`import {scheduler,watchdog,type Watchdog} from '@uvm/system';
+				function work(wdt:Watchdog):number {
+					let sum=0;
+					try { for(let i=0;i<1000000;i++) {sum+=i;if(i%10000===0){scheduler.yield();wdt.feed();}} return sum; }
+					finally { console.log('cleanup'); }
+				}
+				const wdt=watchdog.start({timeoutMs:10000});console.log(work(wdt));wdt.stop();
+			`, { fileName: join(directory, 'system.ts') });
+			const result = equal(await compile(binary), ['reset']);
+			assert.equal(result.status, 0);
+			assert.deepEqual(result.replies[0].logs, ['cleanup', '499999500000']);
+			assert.ok(result.replies[0].metrics.instructions > 10000000);
+		});
+
+		await t.test('watchdog timeout bypasses catch/finally in interpreter and AOT without yielding', async () => {
+			const binary = compileSource(`import {watchdog} from '@uvm/system';
+				watchdog.start({timeoutMs:20});
+				try { while(true){} } catch(error) { console.log('must not catch'); } finally { console.log('must not finalize'); }
+			`, { fileName: join(directory, 'watchdog-timeout.ts') });
+			const app = await compile(binary);
+			// Wall-clock expiry can occur after different instruction counts in
+			// each backend. Compare observable failure semantics, not timing.
+			for (const result of [processResult(runtime, [app.input]), processResult(app.output)]) {
+				assert.equal(result.status, 1, result.stderr);
+				assert.equal(result.replies[0].disposed, true);
+				assert.equal(result.replies[0].faulted, true);
+				assert.equal(result.replies[0].failure.kind, 'runtime');
+				assert.equal(result.replies[0].failure.message, 'application watchdog timeout');
+				assert.deepEqual(result.replies[0].logs, []);
+			}
+		});
+
 		await t.test('uncaught exceptions panic, clean resources and reset identically', async () => {
 			const app = await compile(compileSource(`import {gpio} from '@uvm/hardware';const led=gpio.output({pin:7});
 				led.write(true);try{throw new Error('panic');}finally{console.error('cleanup');}`,
@@ -138,7 +228,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('every instruction budget boundary preserves side effects and fatal trap behavior', async () => {
 			const app = await compile(compileSource(`
-				function sum(n:number):number{let value=0;while(n>0){value+=n;n--;}return value;}
+				function sum(n:number):number{let value=0;for(;n>0;n--){if(n===2)continue;value+=n;}return value;}
 				try{console.log('before');console.log(sum(3));}finally{console.log('finally');}`,
 			{ fileName: join(directory, 'budget.ts') }));
 			const count = equal(app).replies[0].metrics.instructions;

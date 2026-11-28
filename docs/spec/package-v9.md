@@ -21,6 +21,10 @@ Native names are at most 128 UTF-8 bytes. Duplicate imports and unknown names or
 | --- | --- | --- | --- | --- |
 | `uvm.gpio.read` | 1 | GPIO handle | Boolean | Hardware read |
 | `uvm.gpio.write` | 1 | Output GPIO handle, Boolean | Internal Null (`void` in TypeScript) | Hardware write |
+| `uvm.scheduler.yield` | 1 | None | Internal Null | Cooperative host/platform scheduling |
+| `uvm.watchdog.start` | 1 | Integer timeout milliseconds, 1..1073741823 | Opaque Watchdog handle | Take application watchdog ownership |
+| `uvm.watchdog.feed` | 1 | Active Watchdog handle | Internal Null | Refresh application deadline |
+| `uvm.watchdog.stop` | 1 | Active Watchdog handle | Internal Null | Restore default watchdog policy |
 
 The import table binds package names to the runtime registry. Its indices are not native pointers or stable operation IDs across packages.
 
@@ -50,7 +54,15 @@ Explicit throws first search handlers in the current function. When none matches
 
 GPIO_HANDLE materializes an identity for a statically declared resource. Repeated materialization of the same resource compares equal. Handles can be passed to or returned from source functions and used by registered GPIO methods. They cannot be constructed from numbers or arbitrary application objects. Writes additionally require an output resource and a Boolean value.
 
-The runtime owns identities for each application mount. Native calls verify identity against that mount's resource registry; reset/disposal replaces or releases the registry. Handles cannot be stored in scalar state. Resource setup remains static, and UVM9 does not add runtime resource creation, general object allocation, or GPIO interrupts.
+The runtime owns identities for each application mount. Native calls verify identity against that mount's resource registry; reset/disposal replaces or releases the registry. Handles cannot be stored in scalar state. GPIO/display/bus resource setup remains static; general object allocation and GPIO interrupts are not supported.
+
+## System capabilities
+
+Watchdog start executes at runtime and creates one opaque identity for the mount's active application watchdog. Only that identity can feed or stop it; scalar forgeries, stopped identities, and identities from previous starts/mounts fail. Handles can pass through ordinary helper calls but cannot enter scalar state. Starting another watchdog while one is active is a fatal runtime error. Reset/disposal stops monitoring and releases the identity. No new opcode or table is required: these operations use versioned NATIVE_CALL imports. Older runtimes reject packages requiring unfamiliar imports before execution.
+
+The SDK's trusted `options` projection describes how a native options object becomes scalar argument registers. Inline property expressions evaluate once in source order, then are placed in binding argument order. Only the named fields are allowed; spreads, accessors, computed/duplicate fields and general runtime objects are rejected. Compiler handle types/methods resolve by exact trusted declaration and capability kind, preventing a Watchdog from being used as a GPIO or vice versa.
+
+Yield preserves the interpreter or AOT function's active call stack and pending finally completions. GUI execution is isolated on a worker; firmware yields to FreeRTOS and services bounded host work. Application callbacks remain serialized, and UI bindings update at command completion. Yield does not feed an application watchdog. Cancellation and watchdog expiry are fatal traps, not explicit application throws; they bypass catch/finally and use host/runtime cleanup. Headless hosts may emit an unsolicited fault snapshot when an armed watchdog expires while waiting for a command. See the [system guide](../system-guide.md) for platform handover and recovery behavior.
 
 ## Reactive bindings
 
