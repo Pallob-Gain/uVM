@@ -3,13 +3,35 @@
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
-	"engines": { "node": ">=22" },
-	"scripts": {
-		"build:runtime": "cargo build --workspace",
-		"build:counter": "node tools/uvm.mjs build examples/counter/app.tsx -o out/counter.uvm",
-		"sim": "node tools/uvm.mjs run out/counter.uvm",
-		"test": "cargo build --workspace && cargo test --workspace && node --test tests/*.test.mjs",
-		"test:gui": "node tools/uvm.mjs build examples/counter/app.tsx -o out/counter.uvm && node tools/uvm.mjs run out/counter.uvm --smoke-test"
+	"engines": {
+		"node": ">=22"
 	},
-	"dependencies": { "typescript": "5.9.3" }
+	"scripts": {
+		"typecheck": "tsc --project tsconfig.json",
+		"build:runtime": "cargo build -p uvm-runtime",
+		"build:firmware": "node tools/uvm.mjs build examples/firmware/main.tsx --target uvm-esp32s3-reference --assets external -o out/firmware.uvm && node tools/uvm.mjs firmware out/firmware.uvm -o out/firmware-device",
+		"build:aot": "node tools/uvm.mjs build examples/aot/main.ts -o out/aot.uvm && node tools/uvm.mjs aot out/aot.uvm --emit-ir out/aot.ll",
+		"test:aot": "node --test tests/aot.test.mjs",
+		"bench:aot": "node tools/benchmark-aot.mjs",
+		"probe:aot": "node tools/aot-probe.mjs",
+		"build:simulator": "cargo build -p uvm-simulator",
+		"build:counter": "node tools/uvm.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm",
+		"build:headless": "node tools/uvm.mjs build examples/headless/main.ts --target uvm-esp32s3-reference -o out/headless.uvm",
+		"build:desktop": "node tools/uvm.mjs build examples/desktop/main.ts --target desktop -o out/desktop.uvm",
+		"build:peripherals": "node tools/uvm.mjs build examples/peripherals/main.tsx --target uvm-esp32s3-reference -o out/peripherals.uvm",
+		"build:serial": "node tools/uvm.mjs build examples/serial/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
+		"build:exceptions": "node tools/uvm.mjs build examples/exceptions/main.tsx --target desktop -o out/exceptions.uvm",
+		"build:assets": "node tools/uvm.mjs build examples/assets/main.tsx --target desktop  -o out/assets.uvm",
+		"build:smart-hub": "node tools/uvm.mjs build examples/smart-hub/main.ts --target desktop --assets external -o out/smart-hub.uvm",
+		"build:modules": "node tools/uvm.mjs build examples/modules/main.tsx --target desktop -o out/modules.uvm",
+		"sim:modules": "npm run build:modules && node tools/uvm.mjs run out/modules.uvm",
+		"sim:smart-hub": "npm run build:smart-hub && node tools/uvm.mjs run out/smart-hub.uvm",
+		"sim": "node tools/uvm.mjs run out/counter.uvm",
+		"test": "npm run typecheck && cargo build --workspace && cargo test --workspace && node --test tests/*.test.mjs",
+		"test:gui": "npm run build:counter && node tools/uvm.mjs run out/counter.uvm --smoke-test && node tools/uvm.mjs run out/counter.uvm --display 240x240 --smoke-test && npm run build:headless && node tools/uvm.mjs run out/headless.uvm --gui --smoke-test && npm run build:peripherals && node tools/uvm.mjs run out/peripherals.uvm --smoke-test && npm run build:serial && node tools/uvm.mjs run out/serial.uvm --serial UART1=tcp:0 --smoke-test && npm run build:exceptions && node tools/uvm.mjs run out/exceptions.uvm --smoke-test && npm run build:assets && node tools/uvm.mjs run out/assets.uvm --smoke-test && npm run build:smart-hub && node tools/uvm.mjs run out/smart-hub.uvm --smoke-test && npm run build:modules && node tools/uvm.mjs run out/modules.uvm --smoke-test"
+	},
+	"dependencies": {
+		"pngjs": "7.0.0",
+		"typescript": "5.9.3"
+	}
 }

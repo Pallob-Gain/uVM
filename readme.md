@@ -2,64 +2,210 @@
 
 A TypeScript/TSX-to-bytecode platform for reactive embedded applications.
 
-**Current milestone: an experimental desktop compiler, Rust bytecode runtime, and native simulator.** Compile an application to a `.uvm` binary package and test its state, event handlers, and widget updates on your computer without a microcontroller.
+**Current milestone: an experimental compiler, Rust runtime, LLVM AOT backend, LVGL simulator, and ESP32-S3 reference firmware.** Compile an application to a `.uvm` binary package and test its state, event handlers, and widget updates on your computer without a microcontroller. The AOT path compiles verified packages into machine code for desktop executables or reference firmware. Native-library bindings connect supported C/C++ APIs to application modules.
 
-The long-term design is in [docs/vision.md](docs/vision.md). It describes proposals beyond this implementation. ESP32-S3 firmware integration, LVGL rendering, hardware APIs, and device deployment are not implemented yet.
+Applications can start from `main.ts` or `index.ts`, import local TypeScript/TSX modules, call ordinary named helpers, and opt into a display. The GPIO SDK includes executable TypeScript functions that compile into the same package. Hardware and display modules own their static setup definitions, and UART bindings describe native methods and callbacks. Build-time targets validate declared buses, GPIOs, and UARTs. The Rust desktop host executes startup, helpers, and callbacks, simulates GPIO input/output, and exchanges UART bytes through desktop transports, including applications with no UI.
+
+The long-term design is in [docs/vision.md](docs/vision.md). Reference firmware implements GPIO, UART, and an SPI ST7789 display; measurements on a chosen board, additional peripherals, physical touch, and production deployment remain future work.
+
+For a richer interface, try the [Smart Hub showcase](docs/smart-hub-guide.md): five retained screens with warm rounded cards, bundled artwork, charging progress, home controls, energy summaries, and climate settings. The counter below remains the smallest starting example.
+
+The [documentation index](docs/README.md) links the implementation contracts and guides. Start with the [application guide](docs/application-guide.md) for `main.ts`, optional displays, GPIO, target selection, and migration from direct TSX builds. The [modules guide](docs/modules-guide.md) covers reusable functions, executable GPIO SDK code, module-owned resource definitions, and native bindings. The [assets guide](docs/assets-guide.md) covers PNG imports, embedded/external storage, and bounded image caching. The [serial guide](docs/serial-guide.md) covers UART code and serial monitors using Windows COM pairs or Linux PTY devices.
 
 ## Quick start
 
-Requirements: Node.js 22+, Rust with Cargo and the host's native linker, and Python 3.10+ with Tk for the graphical simulator. The compiler pins TypeScript 5.9.3. The runtime uses only the Rust standard library and has no external Cargo dependencies. Python is not needed for headless execution.
+Requirements: Node.js 22+, Rust 1.95+ with Cargo and the host's native linker, GTK 4.8+ development/runtime libraries, pkg-config, a C compiler, and a working native graphics environment. The simulator is a Rust GTK4 application; LVGL renders its application display, and Cairo blits that framebuffer. Python is used for dependency setup, not simulator execution. Windows GTK libraries must match the Rust toolchain (MSVC or GNU), and GTK DLLs must be available at launch. The compiler pins TypeScript 5.9.3 and pngjs 7.0.0. Desktop graphics and serial dependencies belong to the simulator crate; the portable runtime still uses only the Rust standard library. See the [native simulator setup guide](platforms/desktop-rust/README.md#build-and-run).
 
 From the repository root:
 
 ```sh
 npm install
+python platforms/lvgl/setup.py
 npm run build:counter
 npm run sim
 ```
 
 On Windows PowerShell, use `npm.cmd` in place of `npm` if the system execution policy blocks `npm.ps1`. No execution-policy change is needed.
 
-The simulator opens a native window. Increase, Decrease, and Reset invoke bytecode handlers in the Rust process. The two dependent text widgets update without rebuilding the widget tree. The simulator's reset control remounts the entire application. Close the window to stop its runtime process.
+Open this repository folder in VS Code. The root `tsconfig.json` includes SDK source and declarations for global `console.log`/`console.error`, `@uvm/core`, `@uvm/ui`, `@uvm/display`, `@uvm/hardware`, and `@uvm/target`, plus the examples and hardware descriptions. Its path mappings resolve `@uvm/hardware` and `@uvm/display` to local SDK source modules. Run `npm run typecheck` to check the same project from the command line. These APIs do not need separate npm installations. Compiling also checks the supported language subset.
 
-The `run` command builds the Rust desktop host with Cargo automatically. To use an existing host executable, set `UVM_RUNTIME` or pass `--runtime PATH`. Set `UVM_PYTHON` to select a Python executable if needed.
+The simulator opens a native window. Increase, Decrease, and Reset invoke bytecode handlers in the Rust process. The two dependent text widgets update without rebuilding the widget tree. The Runtime, GPIO, Wiring, and Serial inspector tabs show execution state, simulated pin levels, compiled wiring, and UART connections. Application logs appear in the always-visible **Console** pane at the bottom; drag its divider to resize it. The counter records `Counter application started` there on startup. The simulator's reset control remounts the entire application. Close the window to release its in-process VM and serial workers.
+
+The counter builds for the custom `uvm-esp32s3-reference` profile and declares a 320x240 ST7789 display connected to SPI2. Its simulator uses those compiled defaults and displays the fixed build target. Display controls let you explicitly preview another size; Apply resizes the display and Rotate swaps dimensions. Changing the preview preserves application state and widgets. Legacy UVM1 packages retain the selectable preview-only hardware controls.
+
+Display presets include 240×240, 320×240, 480×320, 480×480, 800×480, and 1024×600. Custom dimensions range from 1 to 4096 per axis. Hardware profiles identify declared resources; the desktop host simulates GPIO levels but does not emulate CPU, memory, electrical peripherals, or device timing. The RGB565 buffer estimate is `width × height × 2` bytes for one full buffer, not total application memory.
+
+The device rectangle keeps the selected logical resolution inside the larger preview workspace. Application font sizes use display pixels, independently of desktop DPI scaling. The counter fits 240×240 and 320×240 displays; switching resolutions does not automatically shrink arbitrary application layouts. After changing application styles, rebuild the `.uvm` package before reopening it.
+
+Use **Save preview** to store explicit preview overrides next to the package as `NAME.simulator.json`; **Package preview** restores the compiled dimensions for the session. CLI dimensions take precedence over compatible saved overrides, which take precedence over package dimensions. Legacy settings do not silently replace new package defaults. GUI smoke tests ignore saved settings and do not write them.
+
+The `run` command builds the Rust simulator with Cargo automatically. Select a prebuilt GUI with `UVM_SIMULATOR` or `--simulator PATH`. `UVM_RUNTIME`/`--runtime PATH` select the command-line runtime for inspection and headless execution; interactive GUI execution uses the linked VM library.
+
+## Compile to native code with LLVM
+
+With LLVM/Clang 20 and the native linker for your Rust host installed:
+
+```sh
+node tools/uvm.mjs build examples/aot/main.ts --target desktop -o out/aot.uvm
+node tools/uvm.mjs aot out/aot.uvm -o out/aot.exe --opt 2 --emit-ir out/aot.ll
+node tools/aot-probe.mjs
+node tools/benchmark-aot.mjs
+```
+
+On Linux, use an executable path without `.exe`. Select Clang through `--clang PATH` or `UVM_CLANG`. Generated LLVM functions use native calls and branches while sharing value management, exception behavior, GPIO/UART operations, and limits with the interpreter. The native executable exposes the command-line JSON protocol; it does not open a simulator window. Its host CPU target is separate from the package's simulated hardware profile.
+
+The [AOT guide](docs/aot-guide.md) explains toolchain setup, native execution, comparison tests, and benchmarks. Desktop benchmark results do not measure microcontroller performance.
+
+## Build reference firmware and bind native libraries
+
+```sh
+node tools/uvm.mjs firmware out/counter.uvm --target uvm-esp32s3-reference -o out/counter-firmware --setup
+node tools/uvm.mjs add arduino TFT_eSPI
+node tools/uvm.mjs build examples/tft-espi/main.ts --target uvm-esp32s3-reference -o out/tft-espi.uvm
+node tools/uvm.mjs firmware out/tft-espi.uvm -o out/tft-firmware --setup
+```
+
+The firmware command creates an ESP-IDF ELF, application binary and merged flash image. LLVM AOT is the default; `--mode vm` builds the interpreter variant. `--setup` provisions the pinned toolchain under the repository cache on Windows x64, without global installation. It never flashes a device. The reference profile assumes an ESP32-S3 module with 8 MiB flash and 8 MiB octal PSRAM; the [firmware guide](platforms/esp32s3/README.md) documents wiring, USB console commands and build limitations. Physical timing, wiring and display orientation still need validation on a chosen board.
+
+`add arduino TFT_eSPI` installs the pinned library and generates its declared TypeScript/C++ bindings. `bind HEADER --name NAME --source SOURCE` uses Clang to discover supported public APIs in other C/C++ libraries. Signatures with unsupported pointers, ownership or callbacks are reported rather than guessed. LVGL is the standard display renderer; a direct TFT_eSPI application owns its display exclusively. See the [native library guide](docs/native-libraries-guide.md) and [native example](examples/native-library/main.ts).
+
+## Smart Hub showcase
+
+After installing dependencies, run:
+
+```sh
+npm run sim:smart-hub
+```
+
+This builds `examples/smart-hub/main.ts` and opens the **800×480** Hearth dashboard. To build and run separately, use `npm run build:smart-hub` followed by `node tools/uvm.mjs run out/smart-hub.uvm`.
+
+| Screen | Try it |
+| --- | --- |
+| Overview | Open a card to navigate to another screen |
+| EV charging | Start/pause charging and explicitly advance 15 simulated minutes |
+| Smart Home | Toggle lights, the door lock, and the music control |
+| Smart Meter | Switch Today/This week to view different chart fixtures and readings |
+| Climate | Change the temperature between 18° and 28° and switch eco/comfort modes |
+
+Returning to Overview preserves the controls' state; **Reset application** restores the initial application. Hidden pages remain mounted, and the VM rejects clicks on hidden controls. Keep the designed 800×480 size: smaller previews do not automatically rearrange the layout.
+
+All values and controls are simulated. Clock/date/weather and charts are fixed fixtures, music does not play audio, and charging advances only when requested. The example controls no physical devices and adds no timer. Its original artwork and interface are inspired by LVGL's Smart Hub workflow, and its widgets now render through LVGL. See the [walkthrough and source organization](docs/smart-hub-guide.md).
 
 ## Compile and test your own package
 
 ```sh
-node tools/uvm.mjs build examples/counter/app.tsx -o out/counter.uvm
+node tools/uvm.mjs targets
+node tools/uvm.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
+node tools/uvm.mjs inspect out/counter.uvm
 node tools/uvm.mjs run out/counter.uvm
+node tools/uvm.mjs run out/counter.uvm --display 240x240
 node tools/uvm.mjs run out/counter.uvm --headless --click 3 --click 3 --click 4
 ```
 
 Headless mode emits JSON snapshots with widget IDs, state values, changed properties, executed-instruction counts, and active subscription counts. In the supplied counter, buttons 3, 4, and 5 are Increase, Decrease, and Reset. The command above produces count values 0, 1, 2, and 1, including the initial snapshot.
 
-The simulator loads **the compiled `.uvm` package**, independently of its source file. The Rust process executes the instructions; Python only renders widgets and forwards events. This is an application simulator, not an ESP32 emulator: it cannot run ESP32 firmware `.bin`/ELF images or validate hardware timing, peripherals, PSRAM behavior, or physical display performance.
+For a display-free GPIO application:
+
+```sh
+npm run build:headless
+node tools/uvm.mjs run out/headless.uvm
+```
+
+This example creates an output and an input, writes the output, and uses global `console.log` to record their simulated values. No logging import is needed. The CLI detects that it has neither a display nor UARTs, prints the startup snapshot, and exits without opening a window. Continuous polling, timers, and GPIO interrupt callbacks are not implemented. `inspect` validates a package and prints its configuration without executing startup. Snapshots include `application`, `gpio`, per-command `logs`, `serial`, and `serialTx`. For a generic desktop display without physical wiring, use `npm run build:desktop` and run `out/desktop.uvm`.
+
+To keep a display-free application open in the hardware inspector, use `node tools/uvm.mjs run out/headless.uvm --gui`. This opens the diagnostic tabs and bottom Console pane without adding an application display. Input controls change virtual pin levels; they do not rerun startup or invoke application callbacks.
+
+For an interactive GPIO example:
+
+```sh
+npm run build:peripherals
+node tools/uvm.mjs run out/peripherals.uvm
+```
+
+In the GPIO tab, click GPIO6's input square to toggle its level and wait for runtime confirmation. You can also focus the square and press Space or Enter. Click **Read input and drive LED** in the application display. The compiled handler reads GPIO6, writes GPIO7, updates the sampled text and counter, and records a message in the bottom Console pane. GPIO7's output square is read-only because application code owns outputs.
+
+Pin squares show green `1` for High, slate blue `0` for Low, and a gray dash when unavailable; text labels also show the level. A click requests the opposite of the last confirmed input level, and the display changes only after acknowledgement. Wiring shows the declared SPI display and I2C bus; SPI/I2C transfers and ADC/PWM interaction are not implemented. See the [peripheral walkthrough](docs/application-guide.md#interact-with-peripherals) for lifecycle and console behavior.
+
+For reusable application helpers and the GPIO SDK:
+
+```sh
+npm run build:modules
+node tools/uvm.mjs run out/modules.uvm
+```
+
+`npm run sim:modules` combines those steps. Click **Toggle LED** to call the local `toggleAndRead` helper, which calls the SDK's `toggle(pin)` and reads back GPIO7. The output square, text, and Console update together. Both the local helper and [SDK implementation](sdk/hardware/src/gpio.ts) execute as compiled bytecode; only the final GPIO read/write crosses the VM's native binding boundary. See the [modules guide](docs/modules-guide.md) and [example source](examples/modules/main.tsx).
+
+For UART send/receive:
+
+```sh
+npm run build:serial
+node tools/uvm.mjs run out/serial.uvm
+```
+
+The display-free serial example opens the simulator so its endpoints remain available. On Linux/POSIX, it creates a PTY automatically; open the **Monitor device** path shown in the **Serial** tab in a serial terminal. On Windows, select an installed virtual COM pair. Type bytes to receive the application's echo; `serial.onData((buffer) => { ... })` receives the chunk directly, echoes it with `serial.write(buffer)`, and logs `buffer.length` in Console.
+
+For an existing virtual COM pair such as COM11 ↔ COM12, run `node tools/uvm.mjs run out/serial.uvm --serial UART1=COM11:COM12`, then open COM12 in PuTTY's **Serial** mode at 115200 baud, 8N1, no flow control. The Rust host opens COM devices directly; no pyserial installation is needed. Windows `auto` waits for pair selection and buffers startup output; it never falls back to TCP or opens an arbitrary physical port. See the [Windows setup steps](docs/serial-guide.md#connect-through-windows-com-ports) for the separate driver dependency. TCP is available only through an explicit `--serial UART1=tcp:PORT`. Explicit `--headless` still prints snapshots and exits; display-free packages without UARTs keep their original automatic headless behavior.
+
+`console.log(...values)` and `console.error(...values)` join supported values with spaces into bounded log entries. Error-level messages appear in red and do not themselves stop execution. Messages and aligned severity are returned as `logs`/`logLevels`, not raw stdout lines. UVM4 also formats restricted Error values; format placeholders and general object inspection are unsupported. See [logging](docs/application-guide.md#logging).
+
+For caught errors and panic recovery:
+
+```sh
+npm run build:exceptions
+node tools/uvm.mjs run out/exceptions.uvm
+```
+
+**Catch an error** demonstrates `throw new Error(...)`, `try/catch/finally`, and `console.error` while the application continues. **Throw uncaught error** runs its `finally` block before panicking the application, displays the reason in Console, releases active resources, and keeps **Reset application** available. Both handlers log their cleanup. Startup failures also produce a diagnostic snapshot; reset may fail again if startup throws unconditionally. Only explicit throws are catchable; compiler errors and fatal VM/resource limits bypass application catch/finally. See the [error-handling guide](docs/error-handling.md).
+
+For bundled images and icons:
+
+```sh
+npm run build:assets
+node tools/uvm.mjs run out/assets.uvm
+```
+
+Keep source PNGs in an `assets/` folder or another convenient directory, import them with `import logo from './assets/logo.png'`, and use `<Image source={logo} fit="contain" style={{ width: 64, height: 64 }} />`. Only referenced images are compiled. `--assets embedded` is the default and produces a self-contained package. `--assets external` produces a UVM8-or-newer manifest with compiled RGBA8 files in `assets/` beside the package; move both together. The simulator reads image data only when needed and uses a bounded image cache, independent of storage mode.
+
+```sh
+node tools/uvm.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm
+node tools/uvm.mjs run out/smart-hub.uvm --asset-cache-mib 4
+```
+
+The cache defaults to 4 MiB of RGBA pixels; the Runtime inspector shows occupancy. Hidden unused images can be evicted, and an oversized visible working set reports an error. This budget excludes LVGL draw buffers, fonts, widget storage, and GTK/compositor overhead. Image sources/styles remain static; application-imported fonts, audio, SVG, JPEG, animation, and general application file APIs remain future work. See the [assets guide](docs/assets-guide.md) for storage limits, relocation, and fit modes.
+
+The custom reference profile is example hardware, not a claim about a purchased board. Its pin aliases and default wiring are in [hardware/boards/uvm-esp32s3-reference.ts](hardware/boards/uvm-esp32s3-reference.ts); see [hardware configuration](hardware/README.md) for SPI, I2C, GPIO capabilities, and validation rules. Select targets during `build`; the simulator cannot rebind an existing package to another target.
+
+The simulator loads **the compiled `.uvm` package**, independently of its source file. The native Rust host links the portable VM for instructions and callbacks, while separate host modules render widgets and transport serial bytes. This is an application simulator, not an ESP32 emulator: it cannot run ESP32 firmware `.bin`/ELF images or validate hardware timing, electrical behavior, PSRAM behavior, or physical display performance.
 
 ## Tests
 
 ```sh
 npm test
 npm run test:gui
-python -m unittest discover -s tests -p test_simulator.py
+cargo test --workspace
 ```
 
-`npm test` builds the desktop host and runs Rust unit tests plus compiler and cross-language integration tests. `test:gui` uses a hidden native window to load the counter package, click a button, check retained widgets, reset, and close. A working graphical desktop/Tk installation is required for that smoke test; headless CI can run `npm test` alone.
+`npm test` builds the workspace and runs Rust host/runtime tests plus compiler and cross-language integration tests. `test:gui` runs nine native Rust GTK4 smoke tests: two counter sizes, the display-free hardware inspector, peripherals, serial, exceptions, assets, Smart Hub, and modules. They exercise VM events, preview rendering, reset and cleanup; serial smoke explicitly selects TCP. Rust integration tests also run compiled Smart Hub journeys, GPIO, panic/recovery, and binary serial callbacks in process. Module integration tests check SDK source changes, call ordering, recursion limits, cross-call exceptions, and transitive binding effects. Native GUI smokes require a graphical desktop; window-free tests render actual LVGL pixels, verify bounded RGB565 flushes, and check layout, text, image compositing, progress, and hit testing. GTK presentation tests blit those pixels to offscreen Cairo surfaces. Real PTY tests run on POSIX. Actual COM/PuTTY validation requires an installed compatible virtual pair. The archived Python tests remain optional historical comparisons.
 
 ## Implemented language boundary
 
-The first prototype supports a single exported `App` component with scalar state, a static View/Text/Button tree, text bindings, and event handlers. Supported operations include numeric arithmetic, scalar comparisons, boolean conditions, and assignments to state. Event handlers capture the component's state cells by stable IDs. Unsupported syntax is diagnosed at compilation.
+UVM2 supports a `.ts` or `.tsx` entry with static named SDK/local imports, literal hardware configuration, top-level resource setup, scalar startup computation, bounded loops, logging, and GPIO reads/writes. UVM3 adds UART byte reads/writes and readable callbacks. UVM4 supports explicit throw/catch/finally, restricted Error values, and error-level logging; finally lowers to its existing instructions and handlers. UVM5 adds PNG default imports and static Image widgets. UVM6 adds retained View visibility, numeric Progress ring/bar widgets, and static border/font styling. UVM7 adds `serial.onData(buffer => { ... })` and immutable byte buffers with length, indexing, UTF-8/hex conversion, and direct writes. UVM8 adds external image manifests; native file loading and image caching are lazy for both storage modes. UVM9 adds ordinary helper calls, opaque GPIO handle values, and versioned native binding imports. `render(Component, { display })` explicitly selects one imported or local component. A `.tsx` entry can keep its component and GPIO handles in the same file, as the peripheral example does. The component supports scalar state, a static View/Text/Button/Image/Progress tree, typed property bindings, and event handlers. Supported scalar operations include numeric arithmetic, comparisons, boolean conditions, and state assignments. Event handlers capture state cells by stable IDs. Unsupported syntax is diagnosed at compilation.
 
-This is a restricted TypeScript/TSX language. General objects, arrays, user-defined function calls/components, general closures, asynchronous code, dynamic widget trees, and full JavaScript coercion are outside this milestone. Numbers use f64; display formatting is a prototype conversion, not complete ECMAScript formatting conformance. See [the package and runtime contract](docs/spec/package-v1.md) for precise execution semantics.
+This is a restricted TypeScript/TSX language. Modules support inert constants, named synchronous functions with simple required parameters, named import/re-export aliases, erased named type-only imports, and static tables of named functions. Only reachable helpers enter the package. Calls accept supported scalars, Error values, SerialBuffers, and opaque GPIO handles; limits are 32 arguments and 32 active frames including the startup/callback/binding frame. Recursion shares the command's instruction and allocation budgets. Pure helpers can run in bindings; transitive hardware access, logging, state writes, and exception effects cannot. The GPIO `read`, `write`, and `toggle` functions are SDK source. All current hardware/display resource setup and UART operation/callback definitions belong to their SDK modules. UI, state, console, Error, and buffer primitives retain dedicated lowering.
+
+General runtime objects/arrays, function-valued variables, dynamic dispatch, general closures, asynchronous code, nested user components, dynamic widget trees, imported side effects, and import cycles remain unsupported. Error/buffer/handle state storage, general buffer construction/mutation/array methods, Error causes/stacks/subclasses, `break`, and `continue` are unsupported. Resource setup and UART callback registration must be at entry top level. Resource-handle conditions do not detect physical device availability. SPI/I2C transfer APIs, timers, PWM, ADC, and GPIO interrupt callbacks are future work. Numbers use f64; display formatting is not complete ECMAScript formatting conformance. See [UVM9 calls and native bindings](docs/spec/package-v9.md), [UVM4 exceptions](docs/spec/package-v4.md), and the shared [UVM1 scalar execution contract](docs/spec/package-v1.md).
+
+Legacy direct TSX compilation with an exported `App` component still emits UVM1 and accepts no build target, image assets, exception features, UVM6 UI features, or UVM9 helpers. Bootstrap entries select UVM9 for ordinary helper calls, materialized GPIO handles, or native imports; otherwise UVM8 for referenced external images, UVM7 for `onData`, UVM6 for visibility/Progress/new static styles, UVM5 for bundled images, UVM4 for exception/Error/error-logging features, UVM3 for UARTs, or UVM2. Their filename need not literally be `main.ts`. Older feature sets keep their encodings, including direct static GPIO reads/writes. An unused helper import alone does not select UVM9. For a co-located TSX entry, use a local component such as `PeripheralDemo` to avoid the legacy entry pattern. The [UVM6 contract](docs/spec/package-v6.md) defines typed updates and hidden-input behavior; [UVM7](docs/spec/package-v7.md) defines data-event buffers. Legacy `onReadable`/`read()` remain supported for older applications.
 
 Signals use live values. Components mount once; binding functions record state reads and replace their dependencies on reevaluation. Event writes are batched before dependent bindings run. This is not React's state snapshot model.
 
 ## Architecture and organization
 
 ```text
-TSX source -> TypeScript frontend -> uVM instructions + widget metadata
+main.ts + imports + target -> TypeScript frontend -> startup instructions + resource/UI metadata
            -> .uvm package -> Rust verifier / VM / reactive state
-                          -> native desktop renderer
+                          -> shared LVGL renderer / GTK preview or ESP-IDF display
+                          -> LLVM AOT -> native desktop executable or ESP-IDF firmware
 ```
 
 | Directory | Responsibility |
@@ -67,22 +213,36 @@ TSX source -> TypeScript frontend -> uVM instructions + widget metadata
 | `compiler/` | Type checking, supported-subset checks, expression lowering, binary emission |
 | `runtime/` | Portable package reader, verifier, interpreter, state and reactive bindings; desktop protocol binary |
 | `gui/` | Renderer contract and supported desktop layout semantics |
-| `platforms/desktop/` | Python/Tk renderer and subprocess transport |
-| `sdk/` | TypeScript declarations for the supported application API |
+| `platforms/desktop-rust/` | Default GTK4 simulator, LVGL framebuffer presentation, in-process VM session, and serial endpoints |
+| `platforms/lvgl/` | Shared retained scene, real LVGL widgets, bounded assets, and partial RGB565 flushes |
+| `platforms/esp32s3/` | Reference ESP-IDF host, physical GPIO/UART/ST7789 adapters, and firmware configuration |
+| `aot/` | Verified bytecode to native LLVM control flow and shared runtime ABI |
+| `platforms/desktop/` | Archived Python/Tk host for implementation reference |
+| `sdk/` | TypeScript module entries/helpers, module-owned resource/default/callback definitions, and native bindings |
+| `hardware/chips/` | Static TypeScript chip capabilities |
+| `hardware/boards/` | Custom target profiles, pin aliases, reservations, and default wiring |
 | `tools/` | Build/run CLI |
-| `examples/counter/` | Runnable TSX application |
+| `examples/counter/` | Configured SPI display application with imported TSX UI |
+| `examples/headless/` | Display-free GPIO and logging application |
+| `examples/desktop/` | Virtual display application independent of physical wiring |
+| `examples/peripherals/` | Interactive GPIO sampling, output updates, logs, and wiring inspection |
+| `examples/modules/` | Local reusable functions, executable SDK toggle, and opaque GPIO parameters |
+| `examples/serial/` | Display-free UART buffer echo with `onData` and native desktop connections |
+| `examples/exceptions/` | Caught errors, visible uncaught panic, and application reset |
+| `examples/assets/` | PNG imports, bundled Image widgets, fit modes, and retained image rendering |
+| `examples/smart-hub/` | Five-screen 800×480 dashboard with retained navigation, progress, and simulated home controls |
 | `tests/` | Compiler, package, integration, and simulator checks |
 | `docs/spec/` | Authoritative prototype binary/protocol contract |
 | `docs/decisions/` | Implementation decisions and remaining work |
 | `reference/moddable/` | Preserved original SDK; not linked into uVM |
 
-Only implemented platforms have source directories. The planned ESP32-S3 port will live under `platforms/esp32s3/` when its implementation starts. Generated packages live in ignored `out/`; Rust build output lives in ignored `target/`.
+Generated packages and firmware outputs live in ignored `out/`; Rust build output lives in ignored `target/`. Pinned LVGL and ESP toolchains use ignored `.cache/` directories. See [the firmware/LVGL/native-library decision](docs/decisions/0012-firmware-lvgl-and-native-libraries.md) for integration boundaries.
 
 ## Prototype limits
 
-The loader checks versions, checksum, byte lengths, references, instruction encodings, control flow, and register initialization. Runtime operations check scalar types and apply instruction and resource limits. This experimental interpreter is not a security-audited sandbox. CRC detects corruption and does not authenticate application packages. Signing, atomic device activation/rollback, configurable embedded heap allocation, and production scheduling remain future work.
+The loader checks versions, checksum, byte lengths, references, instruction encodings, exception-handler ranges, control flow, and register initialization. Runtime operations check value types and apply instruction and resource limits. This experimental interpreter is not a security-audited sandbox. CRC detects corruption and does not authenticate application packages. Signing, atomic device activation/rollback, configurable embedded heap allocation, and production scheduling remain future work.
 
-The Tk renderer is an initial native desktop backend. It supports a small documented layout/style vocabulary and does not claim pixel-identical LVGL output. The runtime's platform boundary is intended to allow LVGL integration later without executing TypeScript on the device.
+The shared Rust/LVGL renderer supports the documented layout/style vocabulary in the GTK4 simulator and reference firmware. The desktop uses a full framebuffer; firmware flushes bounded RGB565 strips to ST7789. Image residency remains bounded and lazy. Native libraries execute trusted compiled code outside the VM's instruction budget; adapters must have bounded synchronous behavior and cannot be treated as sandboxed third-party code.
 
 ## Provenance and licensing
 

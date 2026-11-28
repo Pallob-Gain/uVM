@@ -133,11 +133,17 @@ test("instruction budget stops valid cyclic bytecode and reset recovers the app"
 	});
 	const result = run(binary, ["click 1", "click 1", "snapshot", "reset"], 20);
 	assert.equal(result.status, 0, result.stderr);
-	assert.equal(result.replies[1].type, "error");
-	assert.match(result.replies[1].message, /budget/i);
+	assert.equal(result.replies[1].type, "snapshot");
+	assert.equal(result.replies[1].faulted, true);
+	assert.equal(result.replies[1].failure.kind, "runtime");
+	assert.match(result.replies[1].failure.message, /budget/i);
 	assert.equal(result.replies[2].type, "error");
-	assert.equal(result.replies[3].type, "error");
+	assert.equal(result.replies[3].type, "snapshot");
+	assert.equal(result.replies[3].faulted, true);
+	assert.deepEqual(result.replies[3].failure, result.replies[1].failure);
 	assert.equal(result.replies[4].type, "snapshot");
+	assert.equal(result.replies[4].faulted, false);
+	assert.equal(result.replies[4].failure, null);
 });
 
 test("native CLI runs compiled packages headlessly and rejects invalid options", () => {

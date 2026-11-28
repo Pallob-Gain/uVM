@@ -2,15 +2,21 @@
 
 **A lightweight virtual machine and reactive GUI platform for embedded systems.**
 
-Write embedded applications in TypeScript and TSX, compile them to portable bytecode, and execute them directly on microcontrollers with a native reactive user interface — without a browser or a full JavaScript engine.
+The goal is to write embedded applications in TypeScript and optional TSX, compile them to portable bytecode, and execute them on microcontrollers with an optional native reactive interface. Applications can also perform display-free computation and hardware work.
 
-> **Project status:** Architecture and design phase. The examples, APIs, commands and implementation choices below are proposals, not yet implemented or benchmarked.
+> **Project status:** The experimental platform includes a restricted TypeScript/TSX compiler, verified UVM1 through UVM9 packages, a Rust interpreter, LLVM AOT, a GTK4 simulator, and ESP32-S3 reference firmware. The shared LVGL renderer draws retained widgets and lazy image assets in the desktop and device hosts. Generated native bindings support a documented subset of C/C++ APIs and an Arduino TFT_eSPI recipe. GPIO/UART/display drivers are implemented for the reference firmware; actual wiring, display orientation, memory peaks, and performance still require a chosen board. The simulator includes GPIO/wiring/serial inspectors, console output, native PTY/COM-pair transports, and exception panic/reset. The 800x480 Smart Hub exercises five retained screens. Desktop tests and successful firmware links do not establish physical hardware behavior.
+
+Use the [repository README](../README.md) for current commands, [package v1](spec/package-v1.md) for shared instruction semantics, [package v2](spec/package-v2.md) for startup/hardware contracts, [package v3](spec/package-v3.md) for UART resources and callbacks, [package v4](spec/package-v4.md) for exceptions and panic diagnostics, [package v5](spec/package-v5.md) for embedded images, and [package v6](spec/package-v6.md) for retained visibility and Progress. This document retains the longer-term goals and identifies proposals separately from implemented behavior.
 
 ## Vision
 
-uVM aims to bring the developer experience of modern web application frameworks to resource-constrained embedded devices. Its first target is the ESP32-S3, with a longer-term goal of supporting other microcontrollers and desktop platforms through a shared runtime and portable bytecode format.
+LLVM AOT lowers a verified `.uvm` package into native functions linked with shared Rust runtime services. Desktop executables and ESP-IDF reference firmware have separate build commands. See the [AOT guide](aot-guide.md), [firmware guide](../platforms/esp32s3/README.md), and [native ABI](spec/aot-abi-v1.md). The interpreter remains available for portable packages; native executables are specific to their target ABI. LVGL renders both desktop and firmware displays. Native library installation and supported C/C++ signature discovery generate bindings without library-specific compiler branches. Physical validation and performance measurements still require a chosen board.
+
+uVM aims to bring the developer experience of modern web application frameworks to resource-constrained embedded devices. Desktop execution and an ESP32-S3 reference firmware build are implemented. Other microcontrollers and desktop backends remain longer-term targets for the shared runtime and bytecode format.
 
 The application should be independently deployable from the native firmware. Developers should be able to update application logic and interfaces without rebuilding the entire firmware image.
+
+Independent application transfer remains a deployment goal. The current firmware embeds the interpreted or AOT application at build time, so either mode currently requires rebuilding its firmware image after application changes. Native AOT additionally requires a new link; dynamic native loading is not implemented.
 
 ## Design goals
 
@@ -25,38 +31,68 @@ The application should be independently deployable from the native firmware. Dev
 
 ## Architecture
 
+The implemented path separates application startup from optional presentation:
+
+```text
+main.ts + local TS/TSX/PNG imports + selected target profile
+    -> TypeScript checking and uVM lowering
+    -> Versioned instructions + startup + optional widgets/assets + hardware declarations
+    -> Rust verification and execution
+       -> interpreter or LLVM native functions with shared runtime services
+       -> bounded logs/errors, simulated or physical GPIO, UART RX/TX/callbacks
+       -> optional widgets rendered by shared LVGL for GTK or ESP-IDF
+```
+
+The implemented execution paths share package verification, runtime services, and rendering:
+
 ```mermaid
 flowchart TD
     A[TypeScript / TSX application] --> B[Compiler]
-    B --> C[Versioned bytecode and resources]
-    C --> D[Virtual machine]
-    D <--> E[Reactive state engine and scheduler]
-    E --> F[Native renderer abstraction]
-    F --> G[LVGL backend]
-    D <--> H[Native hardware API]
-    G --> I[ESP-IDF and FreeRTOS]
-    H --> I
-    I --> J[ESP32-S3: display, touch and peripherals]
+    B --> C[Verified package and resources]
+    C --> D[Rust interpreter]
+    C --> L[LLVM AOT functions]
+    D <--> E[Shared runtime and reactive state]
+    L <--> E
+    E --> F[Shared LVGL renderer]
+    E <--> H[Platform GPIO / UART / native libraries]
+    F --> G[GTK4 desktop preview]
+    F --> I[ESP-IDF partial RGB565 display]
+    H --> J[Desktop simulation or ESP32-S3 drivers]
 ```
 
-| Subsystem | Responsibility | Initial design candidate |
+| Subsystem | Implemented behavior | Future work |
 | --- | --- | --- |
-| Compiler | Parse, type-check, analyze reactive dependencies and emit bytecode | Desktop TypeScript/TSX frontend and custom compiler backend |
-| Virtual machine | Execute instructions, manage values, functions and application contexts | Portable Rust, typed register-based interpreter |
-| Reactive engine | Track state dependencies, schedule updates and manage subscriptions | Compile-time bindings plus runtime dependency tracking |
-| GUI | Widgets, styles, layout, input and animations | Platform-independent interface with LVGL backend |
-| Hardware integration | GPIO, PWM, ADC, SPI, I²C, UART, networking and timers | ESP-IDF native APIs |
-| Scheduling | VM execution, rendering and native tasks | FreeRTOS on ESP32-S3 |
-| Development tools | Compile, simulate, debug and deploy apps | Desktop CLI and later VS Code integration |
+| Compiler | TypeScript parser/checker, static module and resource analysis, AST lowering to uVM instructions | Optimizing IR and a broader supported language |
+| LLVM AOT | Verified packages to LLVM IR, native desktop executables and ESP-IDF firmware, shared runtime semantics | Scalar specialization and measurements on a physical board |
+| Virtual machine | Rust register interpreter with scalar/Error values, explicit throw/catch/finally, verification and instruction budgets | Total heap quotas, production scheduling, and broader value semantics |
+| Reactive engine | Compiled text/visibility/Progress bindings, runtime state-read tracking, one deduplicated flush after an event | Dynamic component ownership, structural updates and broader scheduling |
+| GUI | Retained View/Text/Button/Image/Progress tree, shared LVGL rendering, bounded images and RGB565 strip output | Physical touch drivers, more widgets and animations |
+| Hardware integration | Typed chip/board descriptions, validated wiring, simulated GPIO/UART, native PTY/COM transports, and reference ESP-IDF GPIO/UART/ST7789 drivers | General SPI/I2C transfer APIs, PWM, ADC, device networking, timers and more drivers |
+| Scheduling | Bounded startup and event callbacks; desktop polling and a firmware FreeRTOS event loop | Production real-time policy, timers and application scheduling APIs |
+| Development tools | Build/inspect/run, LLVM AOT and firmware commands; native library add/bind; TypeScript declarations and host inspectors | Device deployment, debugger and editor extension |
 
-The compiler should initially run on a desktop computer. A lightweight on-device compiler and browser-accessible editor can be considered later; running the full Microsoft TypeScript compiler on the MCU is not an initial goal.
+The compiler runs on the desktop. A lightweight on-device compiler and browser-accessible editor can be considered later; running the full Microsoft TypeScript compiler on the MCU is not an initial goal.
 
 ## Example application
 
-The following is an illustrative API, using a signal-based reactive state model and React-like TSX syntax:
+The current entry point declares resources and explicitly mounts a component. This `main.ts` uses the custom reference profile's default SPI display wiring when compiled with `--target uvm-esp32s3-reference`:
+
+```ts
+import { createDisplay } from "@uvm/display";
+import { render } from "@uvm/ui";
+import { App } from "./app";
+
+const display = createDisplay({ driver: "st7789", width: 320, height: 240 });
+render(App, { display });
+```
+
+An explicit `connection` can reference a bus opened with `spi.open(...)` or `i2c.open(...)` and specify controller pins and display control pins/address. Connections must match the selected driver; SPI and I²C are declarations in this milestone, not executable transfer APIs. The [counter entry](../examples/counter/main.ts) demonstrates explicit SPI wiring through `target.pins` aliases. A virtual desktop display is demonstrated by [the desktop entry](../examples/desktop/main.ts).
+
+The imported `app.tsx` uses the implemented signal API:
 
 ```tsx
-import { View, Text, Button, state } from "@uvm/ui";
+import { state } from "@uvm/core";
+import { View, Text, Button } from "@uvm/ui";
 
 export function App() {
     const count = state(0);
@@ -80,60 +116,80 @@ export function App() {
 }
 ```
 
-When `count.value` changes, the runtime should reevaluate the two dependent text bindings. The component does not need to be reexecuted in full, nor does the entire widget tree need to be recreated. The native GUI backend remains responsible for layout, invalidation and drawing as necessary.
+When `count.value` changes, the runtime reevaluates the two dependent text bindings. The component does not execute again, and the retained widget tree remains in place. The native GUI backend handles layout and drawing. The legacy `state` export from `@uvm/ui` remains available; `@uvm/core` also supports state in display-free programs.
 
-The `@uvm/ui` package name and API are illustrative. React-like `useState` and compiler-specific `$state` syntax are alternative designs that must be evaluated before the public API is finalized. A signal model should not be presented as equivalent to React's state snapshot semantics.
+Signals expose live values; this is not React's state snapshot model. The API is implemented but experimental, and is not a promise of production API stability.
+
+A display-free `main.ts` can instead use startup computation and simulated hardware:
+
+```ts
+import { gpio } from "@uvm/hardware";
+import { target } from "@uvm/target";
+
+const led = gpio.output({ pin: target.pins.STATUS_LED, initial: false });
+led.write(true);
+console.log(led.read());
+```
+
+This example uses the reference target's alias and emits no display or widgets. By default, the CLI runs its package without a GUI; `run --gui` opens a native host inspector without adding an application display. Global `console.log(...values)` and `console.error(...values)` require no import and record scalar/Error values in the bounded `logs` array with aligned severity metadata. Resource setup is static entry-level configuration: the compiler emits declarations, the platform host configures simulated or physical resources before startup, and reset/dispose manage their lifetime. Dynamic resource creation is not supported.
+
+The [peripheral example](../examples/peripherals/main.tsx) keeps a local component beside its entry-level GPIO handles. The simulator can change an input's virtual level, then an application button executes bytecode to read it, drive an output, update text, and log the result. Input changes alone do not invoke application code; GPIO interrupts, timers, and automatic polling remain future work. The Wiring tab shows compiled SPI/I2C/display declarations without simulating transfers.
+
+UART is an implemented byte-oriented event source: `uart.open` declares a controller and pins, `onData(buffer => { ... })` delivers each received byte chunk directly, and `write(...)` sends a received buffer, byte, or UTF-8 string. Immutable buffers support length, numeric indexing, and UTF-8/hex conversion. Legacy `onReadable`/`read()` FIFO behavior remains supported. The [serial guide](serial-guide.md) explains native Linux/POSIX PTYs, Windows COM pairs, and optional explicit TCP connections. These transports do not provide embedded UART drivers or reproduce electrical timing.
+
+Application code can catch explicit throws, inspect immutable Error names/messages, and use `console.error` without stopping execution. Finally blocks run after normal completion, explicit throws/rethrows, and callback returns, with the usual return/throw override behavior. Uncaught throws and fatal VM traps release resources and produce visible panic diagnostics with a reset path. Static configuration errors and runtime limits remain outside application catch/finally handling. See [application errors and recovery](error-handling.md) for the exact subset and example.
+
+PNG images and icons use relative default imports and static `<Image source={asset} />` widgets. The compiler emits referenced RGBA8 pixels inside the `.uvm` file or as adjacent compiled assets, so execution never depends on source PNG folders. Shared LVGL implements image sizing, contain/cover/stretch, transparency, and bounded residency. Firmware can read external pixels from its asset partition. Generic application file access, imported fonts/audio, animation, and compressed asset formats remain future work; see the [assets guide](assets-guide.md).
+
+The [Smart Hub example](smart-hub-guide.md) combines these features in a five-screen 800×480 interface: Overview, EV charging, Smart Home, Smart Meter, and Climate. Boolean non-root View visibility retains pages and their state while hiding their layout/input; Progress receives finite percentages from the VM. Static rounded cards, bold text, and alignment provide the dashboard appearance. All readings and controls are fixtures or explicit simulated actions: there is no physical device control, wall-clock charging, audio playback, or added timer.
 
 ## Compiler
 
-Proposed compilation pipeline:
+Implemented compilation pipeline:
 
 ```text
-TypeScript / TSX source
-    -> Lexer / parser / AST
-    -> Type checking and semantic analysis
-    -> Intermediate representation (IR)
-    -> Reactive dependency analysis and optimization
-    -> Bytecode generation
-    -> Application package (.uvm)
+main.ts + supported local imports + target profile
+    -> TypeScript parser and semantic checking
+    -> Static configuration, module and supported-subset validation
+    -> Startup, binding, handler and reachable helper instruction generation
+    -> Normalized hardware metadata and compile-time PNG decoding
+    -> UVM9 with calls/handles/native imports; otherwise the version required by existing features
 ```
 
-The initial language subset should include variables, numeric and Boolean values, strings, arrays, functions, control flow, closures needed by event handlers, components, properties and JSX. Full JavaScript and TypeScript compatibility is not an initial requirement. Define supported semantics explicitly, especially for numbers, objects, closures and asynchronous execution.
+The current executable subset includes scalar numbers, booleans, strings and null, local variables, supported control flow, scalar state, typed bindings, event handlers, logging, GPIO read/write, and UART callbacks. Named synchronous helpers support simple required parameters, direct calls, recursion, named import/re-export aliases, erased type-only imports, and static function namespace tables. Only reachable helper bodies are emitted. Restricted Error values and explicit throw/catch/finally work across helper calls; finally lowers to existing instructions and handlers. Static objects describe configuration and styles. One root component may supply a static JSX tree. Imported modules contain inert declarations rather than executable top-level effects.
 
-Evaluate reusing an existing TypeScript/TSX frontend before investing in a custom parser and type checker. A Rust compiler backend is a proposed direction, not a finalized dependency choice.
+General runtime objects/arrays, function-valued variables and dynamic dispatch, reusable child components with props, arbitrary closures, async execution, and structural JSX changes remain future work. Helpers accept supported scalar/Error/SerialBuffer values and opaque GPIO handles; the latter three cannot enter scalar state. Resource creation remains static at entry top level. Handler captures of scalar state are lowered to stable state IDs. Pure binding helpers track callee state reads and reject transitive side effects. Unsupported syntax, including `break` and `continue`, is rejected rather than passed to a JavaScript engine. Full JavaScript/TypeScript compatibility is not a goal of this prototype.
+
+The GPIO SDK's `read`, `write`, and `toggle` functions are ordinary TypeScript source compiled into the application. Trusted native declarations connect read/write to the VM's GPIO operations; opaque handles cannot be fabricated from application object shapes. SPI/I2C/UART/display configuration and UART operation/callback signatures now belong to their SDK modules, resolved by a generic binding registry. UI and language primitives retain dedicated lowering. See [modules and executable SDK code](modules-guide.md) for this incremental boundary.
+
+The frontend reuses TypeScript and the current lowering backend is JavaScript. A separate optimizing IR or Rust compiler backend would be a future design change, not an existing subsystem.
 
 ## Virtual machine
 
-A typed register-based VM is the preferred design candidate because it can reduce instruction dispatches and support specialized numerical operations. Compare it against a simpler stack-based interpreter with actual benchmarks before locking in the instruction set.
+A Rust register VM is implemented with runtime checks on tagged scalar/Error values. Numbers currently use f64; there are no specialized integer opcodes. The production instruction set remains open to comparison with a stack interpreter or other runtime designs using representative benchmarks.
 
-Consider fixed-width instruction words (initially 32 bits), extended operands, constant-pool references, functions and native calls. Optional embedded numeric types (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `f32`, `f64`) could enable specialized operations. Their overflow, conversion and arithmetic behavior must be defined; these types would be extensions to ordinary TypeScript rather than standard JavaScript runtime types.
+UVM1 through UVM9 use fixed 8-byte instructions, constant-pool references, and separate function and widget tables. UVM2 adds explicit startup and bounded LOG/GPIO_WRITE/GPIO_READ instructions; UVM3 adds UART descriptors, readable callback references, and SERIAL_READ/SERIAL_WRITE. UVM4 adds an exception-handler table and Error/THROW/LOG_ERROR instructions. UVM5 appends RGBA8 assets and Image references; UVM6 adds typed property bindings and Progress descriptors. UVM7 adds data-event buffers; UVM8 adds external asset manifests. UVM9 appends callable and versioned native-import tables with CALL, GPIO_HANDLE, and NATIVE_CALL instructions. Calls allow at most 32 arguments and 32 active frames including the root frame, sharing execution/allocation budgets. Explicit throws propagate to callers; fatal traps bypass application handlers. Older feature sets retain their existing encodings. Compact 32-bit instruction words and optional embedded numeric types (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `f32`, `f64`) remain proposals. Their overflow, conversion and arithmetic rules would need explicit definitions; they would extend ordinary TypeScript runtime semantics.
 
-Illustrative reactive bytecode (symbolic assembly, not a defined binary encoding):
+An implemented state update has the following symbolic shape; constant and state names below stand for table indices:
 
 ```asm
-CREATE_STATE S0, 0
-CREATE_VIEW W0
-CREATE_TEXT W1, W0
-CREATE_TEXT W2, W0
-CREATE_BUTTON W3, W0
-
-BIND_STATE S0, W1, TEXT, FUNC_0
-BIND_STATE S0, W2, TEXT, FUNC_1
-BIND_EVENT W3, CLICK, FUNC_2
-
-FUNC_2:
-    LOAD_STATE R0, S0
-    ADD_I32 R0, R0, 1
-    STORE_STATE S0, R0
-    RETURN
+LOAD_STATE R0, count
+CONST R1, one
+ADD R2, R0, R1
+STORE_STATE R2, count
+RETURN R2
 ```
 
-`STORE_STATE` would mark dependent bindings dirty and schedule their reevaluation. This illustrates the possibility of reactivity being a first-class runtime feature rather than an external JavaScript library. The binding expressions and remaining program sections are omitted for brevity.
+`STORE_STATE` records changed state. After an event completes, the runtime reevaluates affected bindings once and sends changed text properties. Initial state and widgets come from package tables. The authoritative instruction encoding is in the package specifications, not this symbolic example.
 
 ### Runtime safety and memory management
 
-- Version and verify bytecode before execution: validate operand types, instruction boundaries, jumps, resource references and register/stack bounds.
-- Expose native resources through validated handles and capability-based APIs, not raw pointers.
+Implemented checks include package versions/CRC, instruction/reference and exception-handler verification, definite register initialization, value-type checks, per-command instruction budgets, bounded strings/logs/images, hardware resource validation, and whole-application cleanup. Only explicit THROW is catchable; VM traps and resource limits always release resources and require reset. Panic diagnostics have an independent bound so log exhaustion cannot hide the reason. CRC is not authentication. String-content, asset-byte, and native image-cache bounds are not complete heap quotas, and the desktop interpreter is not a security-audited embedded sandbox.
+
+Production design must extend those checks to:
+
+- Maintain verification as new instructions, dynamic objects and native resources are introduced.
+- Keep native resources behind validated handles and per-application capabilities.
 - Enforce instruction budgets, memory quotas, execution time limits and bounded native calls; yield cooperatively to the scheduler.
 - Design explicit ownership and cleanup for components, subscriptions, event handlers, closures and native resources.
 - Consider arenas for short-lived allocations, but evaluate reference counting or tracing collection for longer-lived dynamic objects.
@@ -144,41 +200,36 @@ FUNC_2:
 
 uVM should draw inspiration from React's component syntax, SolidJS's fine-grained reactivity and Svelte's compile-time optimizations, without requiring those frameworks at runtime.
 
-The proposed model combines compile-time dependency analysis for statically known bindings with dynamic tracking for conditional expressions and dependencies that cannot be resolved statically. Batch and deduplicate updates, handle dependency cycles, and dispose subscriptions when their owning widgets are removed. Structural changes such as conditional branches and keyed lists need their own lifecycle and reconciliation rules.
+The implementation compiles binding expressions and records their state reads during execution, including conditional expressions that change dependencies. Events batch writes before a deduplicated binding flush for text, Boolean View visibility, and numeric Progress values. Hidden pages retain bindings/subscriptions and continue to receive relevant updates; navigation does not rerun startup. Reset/dispose release whole-application subscriptions. Compile-time dependency optimization, dynamic component ownership, structural conditional branches and keyed lists remain design work with their own lifecycle rules.
 
 ### GUI features
 
-| Initial scope | Later capabilities |
+| Implemented renderer scope | Later capabilities |
 | --- | --- |
-| View, Text, Button | Navigation and routing |
-| Component properties and state | Animations and transitions |
-| Touch and click events | Charts and richer input widgets |
-| Basic flex layout and styles | Grid layouts and advanced styling |
-| Conditional rendering | Reactive keyed lists and global stores |
-| Basic fonts and images | Async/await, hot reload and debugger |
+| View, Text, Button, static Image, ring/bar Progress | Additional native widgets |
+| Scalar state and one root component | Child component props, navigation and routing |
+| Native button click events | Physical touch, charts and richer input widgets |
+| Basic flex layout, static rounded borders/font styles, bundled LVGL fonts, and PNG images | Grid, application font imports, shadows, gradients, animations and transitions |
+| Conditional text and retained View visibility | Structural conditional rendering, lazy mounting and reactive keyed lists |
+| Retained widget updates and whole-app reset | Async/await, hot reload and debugger |
 
 A full HTML/CSS engine, DOM and browser are explicitly outside the initial scope.
 
 ### Renderer abstraction
 
-LVGL is the initial rendering backend candidate. The VM and reactive engine should be independent of its widget handles and implementation details so the same application can later run using other renderers.
+The Rust GTK4 host links the portable VM and presents completed LVGL pixels. Shared Rust scene code validates snapshots, preserves uVM layout, maintains stable hit-test IDs, and requests only clipped-visible image assets. The native bridge creates real LVGL objects, labels, buttons, images, bars, and arcs. GTK owns host controls and inspectors; Cairo only blits the application framebuffer. The firmware host consumes synchronous partial RGB565 flushes with no full framebuffer in the shared renderer.
 
-Illustrative Rust interface:
+The implemented `uvm_lvgl::Renderer` accepts asset metadata, `sync(&snapshot)`, and `render(width, height, enabled, load_asset, flush_pixels)`. Hosts choose `PixelFormat::Bgra8888` or `PixelFormat::Rgb565`, and use `hit_test(x, y)` to forward stable Button IDs to the VM. An image LRU budget, 32-row draw buffer, bounded font combinations, serialized LVGL calls, and reset/disposal cleanup define the current resource boundary. These limits are not a total process heap quota.
 
-```rust
-trait Renderer {
-    fn create_widget(&mut self, kind: WidgetType) -> WidgetId;
-    fn set_text(&mut self, id: WidgetId, text: &str);
-    fn set_style(&mut self, id: WidgetId, style: Style);
-    fn append_child(&mut self, parent: WidgetId, child: WidgetId);
-    fn remove_widget(&mut self, id: WidgetId);
-    fn invalidate(&mut self, id: WidgetId);
-}
-```
-
-Event delivery, error handling, resource ownership and lifecycle semantics must be specified in the actual interface. LVGL operations must obey its task ownership and locking requirements.
+See [the shared renderer](../platforms/lvgl/README.md) for setup, native ABI, memory accounting, and tests, and [the integration decision](decisions/0012-firmware-lvgl-and-native-libraries.md) for host and library ownership.
 
 ## ESP32-S3 integration
+
+The implemented `uvm-esp32s3-reference` target is a custom description assuming a WROOM-1-N8R8 module and example external display wiring. It does not identify the user's eventual board. Its TypeScript chip/board files describe pin capabilities, exposed/reserved pins and aliases. The compiler resolves those into package metadata, and the desktop runtime checks the supported profile again. A declared capability such as ADC or interrupts does not provide an executable API for it.
+
+The desktop host simulates GPIO, transports UART bytes, and previews the declared display. The reference ESP-IDF host configures physical GPIO/UART and drives ST7789 through SPI using LVGL RGB565 strips. The firmware command builds native ELF/application/merged flash images; it does not flash a connected device. General application SPI/I2C transfer APIs and physical touch drivers remain unsupported. Target selection fixes the package's hardware description; resizing its desktop preview or choosing a COM endpoint does not retarget the package.
+
+The following considerations guide validation and expansion of the reference hardware port:
 
 The ESP32-S3 is the first hardware target. It has two CPU cores running up to 240 MHz and 512 KiB of internal SRAM, of which only a portion is available to application code. An 8 MiB or 16 MiB PSRAM variant is preferred for GUI development; actual module capacity must be verified.
 
@@ -200,7 +251,7 @@ Memory in bytes = width × height × 2 × number of framebuffers
 | 800 × 480 | 750 KiB | 1,500 KiB |
 | 1024 × 600 | 1,200 KiB | 2,400 KiB |
 
-These are exact framebuffer sizes, not total runtime memory requirements. Partial draw buffers may reduce allocation on compatible displays; continuous RGB scanout may still require full framebuffers. Benchmark PSRAM bandwidth, DMA/cache contention, redraw latency and actual frame rate on the selected display hardware.
+These are exact framebuffer sizes, not total runtime memory requirements. The reference ST7789 path uses a 32-row partial buffer: 20,480 bytes at 320-pixel-wide RGB565. Continuous RGB scanout on other display interfaces may still require full framebuffers. Benchmark PSRAM bandwidth, DMA/cache contention, redraw latency and actual frame rate on the selected display hardware.
 
 ### Real-time control
 
@@ -208,46 +259,79 @@ Native firmware should own time-critical peripherals and control loops, such as 
 
 ## Application deployment
 
-Proposed CLI workflow (not implemented):
+Implemented desktop workflow, from the repository root:
 
 ```bash
-uvm build app.tsx
-uvm run app.uvm
-uvm deploy app.uvm --target esp32s3
+node tools/uvm.mjs targets
+node tools/uvm.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
+node tools/uvm.mjs inspect out/counter.uvm
+node tools/uvm.mjs run out/counter.uvm
+
+node tools/uvm.mjs build examples/headless/main.ts --target uvm-esp32s3-reference -o out/headless.uvm
+node tools/uvm.mjs run out/headless.uvm
+node tools/uvm.mjs run out/headless.uvm --gui
+
+npm run build:peripherals
+node tools/uvm.mjs run out/peripherals.uvm
+
+npm run build:serial
+node tools/uvm.mjs run out/serial.uvm
+
+npm run build:exceptions
+node tools/uvm.mjs run out/exceptions.uvm
+
+npm run build:assets
+node tools/uvm.mjs run out/assets.uvm
+
+npm run sim:smart-hub
 ```
 
-Use a dedicated flash partition or suitable filesystem for application packages. Start with USB/serial deployment and consider Wi-Fi or UART updates later. Support bytecode/runtime ABI compatibility checks, atomic activation and recovery from a failed application update before production use.
+`inspect` validates metadata without executing startup. `run` opens the native GUI for display or UART packages; display-free packages without UARTs print their startup snapshot and exit without a window. `--gui` explicitly opens the host inspector; `--headless` prints snapshots and exits even for a UART package. GUI modes use the native Rust simulator; COM access is handled directly by Rust. Startup executes once on mount and again on reset. `--target` is a build selection, while preview sizes and serial endpoints are host settings. Legacy direct `App.tsx` compilation remains available as UVM1 without `--target`.
 
-## Proposed repository structure
+The `firmware` command builds an ESP-IDF image with an embedded VM or AOT application and a separate external-asset partition. Manual flashing uses ESP-IDF tooling and the generated flash arguments after board/wiring selection. Independent package transfer, atomic activation, authentication, recovery and rollback remain production deployment work; no `deploy` command implements them today.
+
+## Repository structure
 
 ```text
 uVM/
-├── compiler/           # TSX frontend, IR, analysis, bytecode generation
-├── runtime/            # VM, verification, memory, scheduler, reactivity
-├── gui/                # Widgets, layouts, styles, renderer abstraction
-├── platforms/
-│   ├── desktop/        # Development simulator
-│   └── esp32s3/        # ESP-IDF and LVGL integration
-├── sdk/                # TypeScript declarations and native API definitions
-├── tools/              # CLI, debugger, future VS Code extension
-├── examples/           # Minimal apps and feature demonstrations
-├── tests/              # Cross-subsystem and conformance tests
-├── docs/               # Architecture, bytecode specification and decisions
-└── README.md
+  compiler/           # TypeScript frontend, analysis, bytecode generation
+  aot/                # Verified packages to LLVM native functions
+  runtime/            # Shared verifier, VM/AOT services and reactivity
+  gui/                # Renderer contract
+  hardware/           # Chip/board descriptions and validation catalog
+  platforms/
+    desktop-rust/     # GTK4 simulator with in-process VM and LVGL preview
+    lvgl/             # Shared retained renderer and native LVGL bridge
+    esp32s3/          # Reference ESP-IDF firmware host and drivers
+    desktop/          # Archived Python/Tk host
+  sdk/                # Executable SDK modules and native/resource catalogs
+  tools/              # Build, inspect, run, AOT, firmware and library commands
+  examples/           # UI, peripherals, UART, native libraries and LLVM AOT
+  tests/              # Compiler/runtime/native/renderer integration tests
+  docs/               # Architecture, binary specifications and decisions
+  reference/moddable/ # Preserved upstream SDK; not linked into uVM
+  README.md
 ```
 
-Future platforms could include ESP32-P4, STM32, Linux, Windows and WebAssembly, subject to hardware resources and backend support. Portable application bytecode does not imply all hardware-specific capabilities exist on every target.
+The implemented reference ESP32-S3 host lives under `platforms/esp32s3/`. Additional device targets and desktop/WebAssembly backends depend on resources and backend support. Portable instructions do not imply that every target supplies the same hardware capabilities. Profile changes must keep compiler catalogs, runtime validation and the package contract aligned.
 
 ## Development roadmap
 
-| Phase | Objective | Acceptance criteria |
+| Milestone | Status | Acceptance boundary |
 | --- | --- | --- |
-| 0 | Architecture | Define language subset, VM semantics, package format, state model and renderer contract; compare alternatives. |
-| 1 | Desktop VM | Execute arithmetic, branches, functions and native calls; reject malformed bytecode; pass unit tests. |
-| 2 | Reactive engine | A counter updates only dependent mock-renderer properties; batching, conditional dependencies and disposal are tested. |
-| 3 | Compiler and GUI | Compile a minimal TSX counter into bytecode and run it end to end on a desktop simulator. |
-| 4 | ESP32-S3 port | Deploy the same supported application package to real hardware with LVGL and touch input. |
-| 5 | Profiling and expansion | Measure performance and memory, then extend features and deployment safely. |
+| Prototype contracts | Implemented, experimental | UVM1 through UVM9 value/resource/asset/property/serial/call semantics, verification, desktop protocol and explicit limitations are documented. |
+| Desktop VM and reactivity | Implemented | Arithmetic/control flow, event handlers, helper calls, transitive dependency replacement, shared budgets and reset/disposal have tests. Dynamic dispatch and general closures remain outside the subset. |
+| Executable SDK modules and resource definitions | Implemented | Named synchronous helpers, static namespaces, opaque GPIO parameters/returns, and source SDK read/write/toggle compile to UVM9. All current hardware/display setup and UART operations/callbacks use SDK-owned definitions; UI and language primitives retain dedicated lowering. |
+| Compiler and native GUI | Implemented | Compile the TSX counter to a package; retain native widgets and update dependent text after clicks. |
+| Entry and hardware declarations | Implemented | Compile `.ts`/`.tsx` entries, local imports and optional display; validate target/wiring; run startup logs and simulated GPIO; inspect without executing startup. |
+| Interactive peripheral inspection | Implemented | Set virtual inputs, run a button handler that updates outputs/text/logs, inspect read-only wiring, and reset; optional host GUI for display-free packages. |
+| Desktop serial events | Implemented | Compile UART configuration and readable callbacks, bound RX/TX, and exchange bytes through native Linux/POSIX PTYs or existing Windows COM pairs (TCP only by explicit selection); GPIO interrupts remain future work; the reference firmware has an embedded UART driver. |
+| Application error recovery | Implemented | Catch explicit throws; run finally on normal completion, explicit throws/rethrows, and callback returns; log errors without stopping; preserve bounded diagnostics, close resources, and offer reset after uncaught exceptions or fatal VM traps. Fatal traps bypass application catch/finally; source stacks remain unsupported. |
+| Embedded image assets | Implemented | Compile referenced static PNGs into embedded or adjacent external RGBA8 resources, stream package validation, and load clipped-visible images into a bounded LRU image cache. Render fit/transparency and release cached images on reset/panic/disposal. Other asset types and compressed storage formats remain future work; display output supports RGB565. |
+| Retained dashboard UI | Implemented | Five-screen 800×480 Smart Hub, strict Boolean visibility and numeric Progress, hidden-input rejection, rounded static styling, retained state/images, and complete reset. All device readings and actions remain simulated. |
+| LLVM AOT and reference firmware | Implemented, physical validation pending | Build native LLVM functions into ESP-IDF firmware with GPIO/UART/ST7789 drivers and shared LVGL rendering; select a board and validate wiring, memory and behavior before hardware claims. |
+| Native library bindings | Implemented subset | Generate typed modules and bounded wrappers for supported C/C++ signatures; install the Arduino TFT_eSPI recipe. Unsupported ownership, callbacks and overloads require adapters. |
+| Production profiling and expansion | Future | Measure device memory, latency, native task timing and display performance before expanding APIs, deployment and recovery guarantees. |
 
 Track internal SRAM and PSRAM peaks, firmware flash footprint, application package size, instruction throughput, event-to-visible-update latency, display frame rate and native task timing. No performance or hardware-support claims should be treated as verified until measured on the actual implementation.
 
@@ -264,17 +348,17 @@ Track internal SRAM and PSRAM peaks, firmware flash footprint, application packa
 
 ## Development guidance for Codex and contributors
 
-Treat this README as the initial project context. The confirmed goals are the project name **uVM**, TypeScript-to-bytecode execution on ESP32, and a React-like reactive native GUI. Other implementation details remain design proposals unless explicitly approved.
+The current [README](../README.md), [contributor instructions](../AGENTS.md), package specifications, [entry/hardware decision](decisions/0002-entry-and-hardware.md), [UART decision](decisions/0003-uart-and-desktop-transports.md), [exception decision](decisions/0004-application-exceptions.md), and [asset decision](decisions/0005-embedded-image-assets.md) describe implemented behavior. This vision covers longer-term TypeScript-to-bytecode execution on ESP32, optional hardware work and a reactive native GUI. Proposed production choices should not be mistaken for existing APIs.
 
-Before implementation:
+Before extending the implementation:
 
 1. Inspect the existing repository and identify any implemented functionality.
 2. Independently evaluate this architecture, including compiler frontend options, custom bytecode versus WebAssembly or existing VMs, state semantics and rendering alternatives.
 3. Document unresolved decisions and trade-offs, and propose a phased implementation plan with concrete tests. Do not silently finalize major architectural choices.
-4. Establish a minimal end-to-end prototype before expanding the scope. Prefer tested functionality over dummy components or large nonfunctional skeletons.
+4. Preserve the working desktop examples and add a small end-to-end demonstration for each new capability before expanding its scope.
 5. Maintain architecture documents and an `AGENTS.md` file as decisions are approved. Distinguish implemented features, measured results and future plans.
 
-The first demonstration should compile a small TSX counter application to bytecode, execute it on a desktop VM, update the appropriate native or mock GUI widgets in response to a click, and ultimately reproduce that behavior on an ESP32-S3.
+The counter and display-free desktop demonstrations are implemented. The next device milestone is to reproduce a supported workload on actual ESP32-S3 hardware and report measured limits separately from simulator results.
 
 ## License
 

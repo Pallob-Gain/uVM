@@ -1,36 +1,70 @@
 #!/usr/bin/env node
 // uVM prototype tooling. Project license not yet selected; see README.md.
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, stat, lstat, open, link, unlink, rename } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve, basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseAot, buildAot } from "./aot.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 function help() {
 	console.log(`uVM desktop prototype
 
-  node tools/uvm.mjs build SOURCE.tsx [-o OUTPUT.uvm]
-  node tools/uvm.mjs run PACKAGE.uvm [--headless] [--click WIDGET_ID ...]
-                         [--budget INSTRUCTIONS] [--runtime EXECUTABLE]
-                         [--smoke-test]
+  node tools/uvm.mjs targets
+  node tools/uvm.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [-o OUTPUT.uvm]
+  node tools/uvm.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll]
+  node tools/uvm.mjs firmware PACKAGE.uvm --target uvm-esp32s3-reference [-o DIRECTORY] [--mode aot|vm] [--setup]
+  node tools/uvm.mjs add arduino TFT_eSPI
+  node tools/uvm.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp
+  node tools/uvm.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
+  node tools/uvm.mjs run PACKAGE.uvm [--headless | --gui] [--click WIDGET_ID ...]
+                         [--budget INSTRUCTIONS] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
+                         [--hardware esp32s3|desktop] [--display WIDTHxHEIGHT]
+                         [--asset-cache-mib 1..64]
+                         [--serial UART1=auto|pty|COM11:COM12|tcp:9001 ...] [--smoke-test]
 
-build compiles the supported TSX subset into verified-on-load binary bytecode.
-run opens the native desktop simulator; --headless prints JSON snapshots.
---smoke-test runs a hidden native window test and closes automatically.
-UVM_PYTHON selects the Python executable; UVM_RUNTIME selects a prebuilt VM.
-Without UVM_RUNTIME/--runtime, run builds the Rust host with Cargo first.
+build compiles a main.ts entry and imported TSX into bytecode; target defaults to desktop.
+aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
+Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
+firmware links ESP-IDF firmware for the reference board; it does not flash a connected device.
+add installs a pinned native library and generates its supported TypeScript/C++ bindings.
+--assets embedded is the default; external writes compiled RGBA sidecars beside the package in assets/.
+Legacy direct App.tsx compilation remains available without --target.
+run opens the native Rust GTK4 simulator; display-free apps without UARTs run without a window.
+--gui opens the simulator hardware panel even for an application without a display.
+--headless prints JSON snapshots. inspect validates and describes a package without running startup.
+UART applications default to native OS serial: a PTY on Linux, or a setup-required state on Windows.
+--serial UART1=COM11:COM12 opens COM11 for the simulator; open COM12 in your serial monitor.
+Windows needs an installed virtual COM pair; choose an existing pair in the Serial inspector.
+Bare COM11 remains an explicit legacy mapping with an unknown monitor-side port.
+TCP is opt-in with --serial UART1=tcp:9001 (tcp:0 selects an available local network port).
+--target chooses the build profile; --hardware/--display are graphical preview options.
+--asset-cache-mib bounds decoded image pixels retained by the native GUI (default 4 MiB).
+The simulator also provides hardware, display preset, custom size, and Rotate controls.
+--smoke-test runs a hidden native window test and closes automatically; it never selects TCP implicitly.
+UVM_SIMULATOR or --simulator selects a prebuilt native GUI; GTK4 is required, Python is not.
+UVM_RUNTIME or --runtime selects a prebuilt VM for headless execution and package inspection.
+Without a prebuilt executable override, the corresponding Rust host is built with Cargo.
 `);
 }
 
 function parse(argv) {
 	const [command, ...rest] = argv;
 	if (!command || command === "--help" || command === "-h") return { command: "help" };
-	if (command !== "build" && command !== "run") throw new Error(`Unknown command: ${command}`);
-	const options = { command, clicks: [] };
+	if (command === "aot") return parseAot(rest);
+	if (["firmware", "add", "bind"].includes(command)) return { command, args: rest };
+	if (command === "targets") {
+		if (rest.length) throw new Error("targets does not accept arguments");
+		return { command };
+	}
+	if (!["build", "run", "inspect"].includes(command)) throw new Error(`Unknown command: ${command}`);
+	const options = { command, clicks: [], serial: [] };
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i];
-		if (["-o", "--output", "--budget", "--runtime", "--click"].includes(arg)) {
+		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets"].includes(arg)) {
 			const value = rest[++i];
 			if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
 			if (arg === "--click") {
@@ -39,19 +73,55 @@ function parse(argv) {
 			} else if (arg === "--budget") {
 				if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1 || Number(value) > 10000000) throw new Error("Budget must be an integer from 1 to 10000000");
 				options.budget = Number(value);
-			} else if (arg === "--runtime") options.runtime = resolve(value);
+			} else if (arg === "--assets") {
+				if (!["embedded", "external"].includes(value)) throw new Error("Assets must be embedded or external");
+				options.assets = value;
+			} else if (arg === "--asset-cache-mib") {
+				if (!/^[0-9]+$/.test(value) || Number(value) < 1 || Number(value) > 64) throw new Error("Asset cache must be an integer from 1 to 64 MiB");
+				options.assetCacheMiB = Number(value);
+			} else if (arg === "--hardware") {
+				if (!["esp32s3", "desktop"].includes(value)) throw new Error("Hardware must be esp32s3 or desktop");
+				options.hardware = value;
+			} else if (arg === "--display") {
+				const dimensions = /^([0-9]{1,4})x([0-9]{1,4})$/i.exec(value.trim());
+				if (!dimensions || dimensions.slice(1).some(dimension => Number(dimension) < 1 || Number(dimension) > 4096)) throw new Error("Display must be WIDTHxHEIGHT with each dimension from 1 to 4096");
+				options.display = `${Number(dimensions[1])}x${Number(dimensions[2])}`;
+			} else if (arg === "--serial") {
+				const mapping = /^UART([0-2])=(auto|pty|COM[1-9][0-9]{0,3}(?::COM[1-9][0-9]{0,3})?|tcp:[0-9]{1,5})$/i.exec(value);
+				if (!mapping || mapping[0] !== value || (mapping[2].toLowerCase().startsWith("tcp:") && Number(mapping[2].slice(4)) > 65535))
+					throw new Error("Serial mapping must be UART1=auto, UART1=pty, UART1=COM11:COM12, UART1=COM11 or UART1=tcp:9001 (TCP port 0..65535)");
+				if (options.serial.some(item => item.startsWith(`UART${mapping[1]}=`))) throw new Error(`UART${mapping[1]} has more than one serial mapping`);
+				const endpoint = mapping[2].toLowerCase().startsWith("tcp:") ? `tcp:${Number(mapping[2].slice(4))}`
+					: mapping[2].toLowerCase().startsWith("com") ? mapping[2].toUpperCase() : mapping[2].toLowerCase();
+				const sides = endpoint.startsWith("COM") ? endpoint.split(":") : [];
+				if (new Set(sides).size !== sides.length) throw new Error("Simulator and monitor COM ports must differ");
+				if (options.serial.some(item => item.split("=")[1].split(":").some(side => sides.includes(side))))
+					throw new Error("A COM port can connect to only one UART, including the monitor side");
+				options.serial.push(`UART${mapping[1]}=${endpoint}`);
+			} else if (arg === "--target") options.target = value;
+			else if (arg === "--runtime") options.runtime = resolve(value);
+			else if (arg === "--simulator") options.simulator = resolve(value);
 			else options.output = resolve(value);
 		} else if (arg === "--headless") options.headless = true;
+		else if (arg === "--gui") options.gui = true;
 		else if (arg === "--smoke-test") options.smoke = true;
 		else if (arg.startsWith("-")) throw new Error(`Unknown option: ${arg}`);
 		else if (options.input) throw new Error(`Unexpected argument: ${arg}`);
 		else options.input = resolve(arg);
 	}
 	if (!options.input) throw new Error(`${command} requires an input path`);
-	if (command === "build" && (options.headless || options.smoke || options.clicks.length || options.runtime || options.budget)) throw new Error("Simulator options cannot be used with build");
-	if (command === "run" && options.output) throw new Error("--output is only supported by build");
+	if (command === "build" && (options.headless || options.gui || options.smoke || options.clicks.length || options.runtime || options.simulator || options.budget || options.hardware || options.display || options.serial.length || options.assetCacheMiB)) throw new Error("Simulator options cannot be used with build");
+	if (command !== "build" && options.output) throw new Error("--output is only supported by build");
+	if (command !== "build" && options.assets) throw new Error("--assets is only supported by build");
+	if (command !== "build" && options.target) throw new Error("--target is only supported by build; the package already declares its target");
+	if (command === "inspect" && (options.headless || options.gui || options.smoke || options.clicks.length || options.simulator || options.budget || options.hardware || options.display || options.serial.length || options.assetCacheMiB)) throw new Error("inspect accepts only a package and optional --runtime");
+	if (options.headless && options.assetCacheMiB) throw new Error("--asset-cache-mib requires the graphical simulator");
+	if (options.headless && options.simulator) throw new Error("--simulator requires the graphical simulator; it cannot be combined with --headless");
+	if (options.headless && options.serial.length) throw new Error("--serial requires the graphical simulator; it cannot be combined with --headless");
+	if (options.gui && options.headless) throw new Error("Use either --gui or --headless");
 	if (options.clicks.length && !options.headless) throw new Error("--click requires --headless");
 	if (options.headless && options.smoke) throw new Error("Use either --headless or --smoke-test");
+	if (options.headless && (options.hardware || options.display)) throw new Error("Hardware and display options require the graphical simulator");
 	return options;
 }
 
@@ -69,45 +139,156 @@ function runtimeExecutable(options) {
 	return join(target, "debug", process.platform === "win32" ? "uvm-runtime.exe" : "uvm-runtime");
 }
 
-function pythonExecutable() {
-	const candidates = process.env.UVM_PYTHON ? [process.env.UVM_PYTHON] : process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
-	for (const executable of candidates) {
-		const probe = spawnSync(executable, ["-c", "import sys, tkinter; assert sys.version_info >= (3, 10)"], { windowsHide: true, timeout: 10000, encoding: "utf8" });
-		if (!probe.error && probe.status === 0) return executable;
+function simulatorExecutable(options) {
+	if (options.simulator || process.env.UVM_SIMULATOR) return options.simulator ?? resolve(process.env.UVM_SIMULATOR);
+	checkedProcess("cargo", ["build", "--quiet", "-p", "uvm-simulator"], { stdio: ["ignore", "inherit", "inherit"] });
+	const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target");
+	return join(target, "debug", process.platform === "win32" ? "uvm-simulator.exe" : "uvm-simulator");
+}
+
+async function temporaryFile(directory, label, data) {
+	const file = join(directory, `.${label}-${randomUUID()}.tmp`);
+	const descriptor = await open(file, "wx");
+	try {
+		await descriptor.writeFile(data);
+		await descriptor.sync();
+	} catch (error) {
+		await descriptor.close();
+		await unlink(file).catch(() => {});
+		throw error;
 	}
-	throw new Error("The native simulator requires Python 3.10+ with tkinter. Set UVM_PYTHON to its executable, or use --headless.");
+	await descriptor.close();
+	return file;
+}
+
+async function existingAsset(file, expected) {
+	let metadata;
+	try { metadata = await lstat(file); }
+	catch (error) { if (error.code === "ENOENT") return false; throw error; }
+	if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error(`Asset sidecar must be a regular file, not a link: ${file}`);
+	const descriptor = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+	try {
+		const current = await descriptor.stat();
+		if (!current.isFile() || current.size !== expected.length) throw new Error(`Asset content collision or corruption: ${file}`);
+		const actual = Buffer.alloc(expected.length);
+		let offset = 0;
+		while (offset < actual.length) {
+			const { bytesRead } = await descriptor.read(actual, offset, actual.length - offset, offset);
+			if (!bytesRead) throw new Error(`Asset sidecar changed while being read: ${file}`);
+			offset += bytesRead;
+		}
+		const { bytesRead } = await descriptor.read(Buffer.alloc(1), 0, 1, offset);
+		if (bytesRead || !actual.equals(expected)) throw new Error(`Asset content collision or corruption: ${file}`);
+		return true;
+	} finally { await descriptor.close(); }
+}
+
+async function publishArtifact(output, artifact) {
+	const directory = dirname(output);
+	await mkdir(directory, { recursive: true });
+	try {
+		const previous = await lstat(output);
+		if (!previous.isFile() || previous.isSymbolicLink()) throw new Error(`Package output must be a regular file, not a link: ${output}`);
+	} catch (error) { if (error.code !== "ENOENT") throw error; }
+	if (artifact.assets.length) {
+		const assetDirectory = join(directory, "assets");
+		try { await mkdir(assetDirectory); } catch (error) { if (error.code !== "EEXIST") throw error; }
+		const metadata = await lstat(assetDirectory);
+		if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error(`Asset output must be a directory, not a link: ${assetDirectory}`);
+		for (const asset of artifact.assets) {
+			if (!/^assets\/[0-9a-f]{64}\.rgba8$/.test(asset.path) || !Buffer.isBuffer(asset.data) || asset.data.length > 4 * 1048576)
+				throw new Error("Compiler returned an invalid external asset");
+			const file = join(directory, asset.path);
+			if (await existingAsset(file, asset.data)) continue;
+			const temporary = await temporaryFile(assetDirectory, "uvm-asset", asset.data);
+			try {
+				// A hard link publishes a complete file atomically without replacing
+				// an existing content-addressed asset used by another package.
+				try { await link(temporary, file); }
+				catch (error) {
+					if (error.code !== "EEXIST") throw new Error(`Cannot publish asset atomically: ${error.message}`);
+					if (!await existingAsset(file, asset.data)) throw new Error(`Asset disappeared during publication: ${file}`);
+				}
+			} finally { await unlink(temporary); }
+		}
+	}
+	// All referenced files are durable before the package becomes visible.
+	// Prior assets are never deleted: other packages may still reference them.
+	const temporary = await temporaryFile(directory, "uvm-package", artifact.binary);
+	try { await rename(temporary, output); }
+	finally { await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; }); }
 }
 
 async function main() {
 	const options = parse(process.argv.slice(2));
 	if (options.command === "help") return help();
+	if (options.command === "aot") return buildAot(options);
+	if (options.command === "firmware") {
+		const { parseFirmware, buildFirmware } = await import("./firmware.mjs");
+		return buildFirmware(parseFirmware(options.args));
+	}
+	if (["add", "bind"].includes(options.command)) {
+		const { libraryCommand } = await import("./libraries.mjs");
+		return libraryCommand([options.command, ...options.args], process.cwd());
+	}
+	if (options.command === "targets") {
+		const { BOARD_PROFILES } = await import("../hardware/catalog.mjs");
+		for (const board of Object.values(BOARD_PROFILES)) console.log(`${board.id}\t${board.name}`);
+		return;
+	}
 	if (options.command === "build") {
-		const { compileFile } = await import("../compiler/index.mjs");
-		const binary = compileFile(options.input);
+		const { resolveTarget } = await import("../hardware/catalog.mjs");
+		if (options.target) resolveTarget(options.target);
+		const { compileFileArtifact } = await import("../compiler/index.mjs");
+		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets });
 		const output = options.output ?? resolve("out", `${basename(options.input, extname(options.input))}.uvm`);
 		if (output.toLowerCase() === options.input.toLowerCase()) throw new Error("Output must differ from source");
-		await mkdir(dirname(output), { recursive: true });
-		await writeFile(output, binary);
-		console.log(`Compiled ${options.input}\n${output} (${binary.length} bytes)`);
+		await publishArtifact(output, artifact);
+		console.log(`Compiled ${options.input}\n${output} (${artifact.binary.length} bytes)`);
+		if (artifact.assets.length) console.log(`${artifact.assets.length} external asset(s), ${artifact.assets.reduce((sum, asset) => sum + asset.data.length, 0)} RGBA bytes in ${join(dirname(output), "assets")}`);
 		return;
 	}
 	const packageInfo = await stat(options.input); // Check without allocating an unbounded file buffer.
-	if (!packageInfo.isFile() || packageInfo.size > 1024 * 1024) throw new Error("Package must be a regular file no larger than 1 MiB");
+	if (!packageInfo.isFile() || packageInfo.size > 8 * 1024 * 1024) throw new Error("Package must be a regular file no larger than 8 MiB (1 MiB for UVM1–4)");
 	const executable = runtimeExecutable(options);
-	if (options.headless) {
+	const inspected = spawnSync(executable, [options.input, "--inspect"], { cwd: root, windowsHide: true, encoding: "utf8", timeout: 10000, maxBuffer: 1024 * 1024 });
+	if (inspected.error) throw new Error(inspected.error.message);
+	if (inspected.status !== 0) throw new Error(inspected.stderr.trim() || "Package validation failed");
+	const description = JSON.parse(inspected.stdout);
+	if (description.type !== "package") throw new Error("Runtime returned an invalid package description");
+	if (options.command === "inspect") { process.stdout.write(inspected.stdout); return; }
+	const uarts = description.application?.uarts ?? [];
+	for (const mapping of options.serial) {
+		if (!uarts.some(uart => uart.port === Number(mapping[4]))) throw new Error(`${mapping.slice(0, 5)} is not declared by this package`);
+	}
+	if (!options.headless && (uarts.length || options.serial.length)) options.gui = true;
+	const withoutDisplay = description.application && description.application.display === null;
+	if (withoutDisplay && !options.gui && options.assetCacheMiB) throw new Error("--asset-cache-mib requires the graphical simulator; use --gui for a display-free application");
+	if (withoutDisplay && options.display) throw new Error("This application has no display; display preview options do not apply");
+	if (withoutDisplay && !options.gui && (options.smoke || options.hardware)) throw new Error("This application has no display; use --gui to open its hardware panel");
+	if (options.hardware && description.application && options.hardware !== description.application.chip) throw new Error(`Package target is ${description.application.target}; --hardware cannot change its compiled target`);
+	if (options.headless || (withoutDisplay && !options.gui)) {
 		const args = [options.input, ...(options.budget ? ["--budget", String(options.budget)] : [])];
 		const result = spawnSync(executable, args, { cwd: root, windowsHide: true, input: [...options.clicks.map(id => `click ${id}`), "quit", ""].join("\n"), encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
 		if (result.stdout) process.stdout.write(result.stdout);
 		if (result.stderr) process.stderr.write(result.stderr);
 		if (result.error) throw new Error(result.error.message);
 		if (result.status !== 0) throw new Error(`Runtime exited with ${result.status ?? result.signal}`);
-		if (result.stdout.trim().split(/\r?\n/).some(line => JSON.parse(line).type === "error")) process.exitCode = 1;
+		if (result.stdout.trim().split(/\r?\n/).filter(Boolean).some(line => {
+			const reply = JSON.parse(line);
+			return reply.type === "error" || reply.faulted === true;
+		})) process.exitCode = 1;
 		return;
 	}
-	const args = [join(root, "platforms", "desktop", "simulator.py"), "--runtime", executable, options.input];
+	const args = [options.input];
+	if (options.gui) args.push("--gui");
+	for (const mapping of options.serial) args.push("--serial", mapping);
 	if (options.budget) args.push("--budget", String(options.budget));
+	if (options.hardware) args.push("--hardware", options.hardware);
+	if (options.display) args.push("--display", options.display);
+	if (options.assetCacheMiB) args.push("--asset-cache-mib", String(options.assetCacheMiB));
 	if (options.smoke) args.push("--smoke-test");
-	checkedProcess(pythonExecutable(), args, { stdio: "inherit", ...(options.smoke ? { timeout: 30000 } : {}) });
+	checkedProcess(simulatorExecutable(options), args, { stdio: "inherit", ...(options.smoke ? { timeout: 30000 } : {}) });
 }
 
 main().catch(error => {

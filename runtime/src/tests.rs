@@ -1,20 +1,24 @@
 // uVM prototype. Project license has not yet been selected.
 use super::*;
 
-fn instruction(opcode: u8, a: usize, b: usize, c: usize) -> Instruction {
+pub(super) fn instruction(opcode: u8, a: usize, b: usize, c: usize) -> Instruction {
     Instruction { opcode, a, b, c }
 }
 
-fn function(code: Vec<Instruction>, registers: usize) -> Function {
+pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
     Function {
         name: "test".into(),
         registers,
+        handler_at: vec![None; code.len()],
+        handlers: Vec::new(),
         code,
     }
 }
 
 fn root() -> Widget {
     Widget {
+        visible: None,
+        progress: None,
         kind: 0,
         parent: None,
         text: String::new(),
@@ -22,8 +26,14 @@ fn root() -> Widget {
     }
 }
 
-fn fixture() -> Package {
+pub(super) fn fixture() -> Package {
     Package {
+        startup: None,
+        hardware: None,
+        assets: Assets::default(),
+        on_data: None,
+        callables: None,
+        native_imports: Vec::new(),
         constants: vec![
             Value::String(String::new()),
             Value::String("{}".into()),
@@ -61,12 +71,16 @@ fn fixture() -> Package {
         widgets: vec![
             root(),
             Widget {
+                visible: None,
+                progress: None,
                 kind: 1,
                 parent: Some(0),
                 text: String::new(),
                 style: "{}".into(),
             },
             Widget {
+                visible: None,
+                progress: None,
                 kind: 2,
                 parent: Some(0),
                 text: String::new(),
@@ -74,6 +88,7 @@ fn fixture() -> Package {
             },
         ],
         bindings: vec![Binding {
+            property: Property::Text,
             widget: 1,
             function: 0,
         }],
@@ -98,7 +113,7 @@ fn wrapped(payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn encode(package: &Package) -> Vec<u8> {
+pub(super) fn encode(package: &Package) -> Vec<u8> {
     let mut payload = Vec::new();
     u16_bytes(&mut payload, package.constants.len());
     for value in &package.constants {
@@ -116,6 +131,9 @@ fn encode(package: &Package) -> Vec<u8> {
                 payload.push(3);
                 u32_bytes(&mut payload, value.len());
                 payload.extend_from_slice(value.as_bytes());
+            }
+            Value::Error(_) | Value::Buffer(_) | Value::Gpio(_) => {
+                panic!("Object values cannot appear in the constant pool")
             }
         }
     }
@@ -153,8 +171,19 @@ fn encode(package: &Package) -> Vec<u8> {
         u16_bytes(&mut payload, constant(&Value::String(widget.text.clone())));
         u16_bytes(&mut payload, constant(&Value::String(widget.style.clone())));
     }
-    u16_bytes(&mut payload, package.bindings.len());
-    for binding in &package.bindings {
+    u16_bytes(
+        &mut payload,
+        package
+            .bindings
+            .iter()
+            .filter(|binding| binding.property == Property::Text)
+            .count(),
+    );
+    for binding in package
+        .bindings
+        .iter()
+        .filter(|binding| binding.property == Property::Text)
+    {
         u16_bytes(&mut payload, binding.widget);
         u16_bytes(&mut payload, binding.function);
     }
@@ -165,7 +194,245 @@ fn encode(package: &Package) -> Vec<u8> {
             u16_bytes(&mut payload, *function);
         }
     }
-    wrapped(&payload)
+    if let Some(hardware) = &package.hardware {
+        use crate::hardware::Connection;
+        fn string(bytes: &mut Vec<u8>, value: &str) {
+            u32_bytes(bytes, value.len());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        u16_bytes(&mut payload, package.startup.unwrap_or(65535));
+        string(&mut payload, &hardware.target);
+        string(&mut payload, &hardware.chip);
+        string(&mut payload, &hardware.revision);
+        u16_bytes(&mut payload, hardware.buses.len());
+        for bus in &hardware.buses {
+            payload.push(bus.kind);
+            payload.push(bus.port);
+            u16_bytes(&mut payload, bus.pin_a);
+            u16_bytes(&mut payload, bus.pin_b);
+            u16_bytes(&mut payload, bus.pin_c.unwrap_or(65535));
+            u32_bytes(&mut payload, bus.frequency);
+        }
+        u16_bytes(&mut payload, hardware.gpios.len());
+        for gpio in &hardware.gpios {
+            u16_bytes(&mut payload, gpio.pin);
+            payload.push(gpio.direction);
+            payload.push(u8::from(gpio.initial));
+            payload.push(gpio.pull);
+        }
+        payload.push(u8::from(hardware.display.is_some()));
+        if let Some(display) = &hardware.display {
+            string(&mut payload, &display.driver);
+            u16_bytes(&mut payload, display.width);
+            u16_bytes(&mut payload, display.height);
+            match &display.connection {
+                Connection::Virtual => payload.push(0),
+                Connection::Spi {
+                    bus,
+                    cs,
+                    dc,
+                    reset,
+                    frequency,
+                    mode,
+                } => {
+                    payload.push(1);
+                    u16_bytes(&mut payload, *bus);
+                    u16_bytes(&mut payload, cs.unwrap_or(65535));
+                    u16_bytes(&mut payload, *dc);
+                    u16_bytes(&mut payload, reset.unwrap_or(65535));
+                    u32_bytes(&mut payload, *frequency);
+                    payload.push(*mode);
+                }
+                Connection::I2c {
+                    bus,
+                    address,
+                    reset,
+                } => {
+                    payload.push(2);
+                    u16_bytes(&mut payload, *bus);
+                    payload.push(*address);
+                    u16_bytes(&mut payload, reset.unwrap_or(65535));
+                }
+            }
+        }
+        let version: u16 = if package.callables.is_some() || !package.native_imports.is_empty() {
+            9
+        } else if package
+            .assets
+            .locations
+            .iter()
+            .any(|location| matches!(location, Some(assets::Location::External { .. })))
+        {
+            8
+        } else if package.on_data.is_some() {
+            7
+        } else if package.widgets.iter().any(|widget| widget.kind == 4)
+            || package
+                .bindings
+                .iter()
+                .any(|binding| binding.property != Property::Text)
+        {
+            6
+        } else if !package.assets.items.is_empty()
+            || package.widgets.iter().any(|widget| widget.kind == 3)
+        {
+            5
+        } else if package.functions.iter().any(|function| {
+            !function.handlers.is_empty()
+                || function
+                    .code
+                    .iter()
+                    .any(|instruction| instruction.opcode >= 23)
+        }) {
+            4
+        } else if hardware.uarts.is_empty() {
+            2
+        } else {
+            3
+        };
+        if version >= 3 {
+            u16_bytes(&mut payload, hardware.uarts.len());
+            for uart in &hardware.uarts {
+                payload.push(uart.port);
+                u16_bytes(&mut payload, uart.tx);
+                u16_bytes(&mut payload, uart.rx);
+                u32_bytes(&mut payload, uart.baud_rate);
+                payload.push(uart.data_bits);
+                payload.push(uart.parity);
+                payload.push(uart.stop_bits);
+                u16_bytes(&mut payload, uart.on_readable.unwrap_or(65535));
+            }
+        }
+        if version >= 4 {
+            u16_bytes(
+                &mut payload,
+                package
+                    .functions
+                    .iter()
+                    .map(|function| function.handlers.len())
+                    .sum(),
+            );
+            for (id, function) in package.functions.iter().enumerate() {
+                for handler in &function.handlers {
+                    u16_bytes(&mut payload, id);
+                    u32_bytes(&mut payload, handler.start);
+                    u32_bytes(&mut payload, handler.end);
+                    u32_bytes(&mut payload, handler.catch_pc);
+                    u16_bytes(&mut payload, handler.register);
+                }
+            }
+        }
+        if version >= 5 {
+            u16_bytes(&mut payload, package.assets.items.len());
+            for (id, asset) in package.assets.items.iter().enumerate() {
+                let location = package.assets.locations.get(id).and_then(Option::as_ref);
+                let external = matches!(location, Some(assets::Location::External { .. }));
+                payload.push(u8::from(external));
+                u16_bytes(&mut payload, asset.width);
+                u16_bytes(&mut payload, asset.height);
+                u32_bytes(
+                    &mut payload,
+                    if external {
+                        asset.width * asset.height * 4
+                    } else {
+                        asset.data.len()
+                    },
+                );
+                if let Some(assets::Location::External { path, checksum }) = location {
+                    string(&mut payload, path);
+                    u32_bytes(&mut payload, *checksum as usize);
+                } else {
+                    payload.extend_from_slice(&asset.data);
+                }
+            }
+            u16_bytes(&mut payload, package.assets.images.iter().flatten().count());
+            for (widget, image) in package.assets.images.iter().enumerate() {
+                if let Some(image) = image {
+                    u16_bytes(&mut payload, widget);
+                    u16_bytes(&mut payload, image.asset);
+                    payload.push(image.fit);
+                }
+            }
+        }
+        if version >= 6 {
+            u16_bytes(
+                &mut payload,
+                package
+                    .bindings
+                    .iter()
+                    .filter(|binding| binding.property != Property::Text)
+                    .count(),
+            );
+            for binding in package
+                .bindings
+                .iter()
+                .filter(|binding| binding.property != Property::Text)
+            {
+                u16_bytes(&mut payload, binding.widget);
+                payload.push(if binding.property == Property::Visible {
+                    0
+                } else {
+                    1
+                });
+                u16_bytes(&mut payload, binding.function);
+            }
+            u16_bytes(
+                &mut payload,
+                package
+                    .widgets
+                    .iter()
+                    .filter(|widget| widget.progress.is_some())
+                    .count(),
+            );
+            for (id, widget) in package.widgets.iter().enumerate() {
+                if let Some(progress) = &widget.progress {
+                    u16_bytes(&mut payload, id);
+                    payload.push(progress.variant);
+                }
+            }
+        }
+        if version >= 7 {
+            let callbacks = package.on_data.as_deref().unwrap_or(&[]);
+            u16_bytes(&mut payload, callbacks.iter().flatten().count());
+            for (uart, function) in callbacks.iter().enumerate() {
+                if let Some(function) = function {
+                    u16_bytes(&mut payload, uart);
+                    u16_bytes(&mut payload, *function);
+                }
+            }
+        }
+        if version >= 9 {
+            let callables = package.callables.as_deref().unwrap_or(&[]);
+            u16_bytes(&mut payload, callables.iter().flatten().count());
+            for (id, arity) in callables.iter().enumerate() {
+                if let Some(arity) = arity {
+                    u16_bytes(&mut payload, id);
+                    payload.push(*arity as u8);
+                }
+            }
+            u16_bytes(&mut payload, package.native_imports.len());
+            for import in &package.native_imports {
+                string(&mut payload, import.name());
+                u16_bytes(&mut payload, 1);
+            }
+        }
+        let mut bytes = wrapped(&payload);
+        bytes[..4].copy_from_slice(match version {
+            9 => b"UVM9",
+            8 => b"UVM8",
+            7 => b"UVM7",
+            6 => b"UVM6",
+            5 => b"UVM5",
+            4 => b"UVM4",
+            3 => b"UVM3",
+            _ => b"UVM2",
+        });
+        bytes[4..6].copy_from_slice(&version.to_le_bytes());
+        bytes[6..8].copy_from_slice(&version.to_le_bytes());
+        bytes
+    } else {
+        wrapped(&payload)
+    }
 }
 
 #[test]
@@ -184,7 +451,10 @@ fn valid_counter_roundtrips_and_reacts() {
     assert_eq!(runtime.states[0], Value::Number(1.0));
     assert_eq!(runtime.metrics.instructions, 9);
     assert_eq!(runtime.metrics.bindings_evaluated, 1);
-    assert_eq!(runtime.updates, vec![(1, "Count: 1".into())]);
+    assert_eq!(
+        runtime.updates,
+        vec![(1, Property::Text, Value::String("Count: 1".into()))]
+    );
     assert!(runtime
         .command("snapshot")
         .unwrap()
@@ -372,7 +642,7 @@ fn budget_is_shared_by_event_and_bindings_and_fault_requires_reset() {
     assert!(runtime
         .command("snapshot")
         .unwrap()
-        .contains("reset required"));
+        .contains("\"faulted\":true"));
     assert!(runtime
         .command("click 2")
         .unwrap()
@@ -599,6 +869,8 @@ fn dependency_tracking_switches_branches_and_releases_old_edges() {
         1,
     ));
     package.widgets.push(Widget {
+        visible: None,
+        progress: None,
         kind: 2,
         parent: Some(0),
         text: String::new(),
@@ -662,6 +934,8 @@ fn aggregate_strings_prevent_references_amplifying_memory_without_limit() {
         .push(Value::String("a".repeat(MAX_STRING_BYTES)));
     for _ in 0..70 {
         package.widgets.push(Widget {
+            visible: None,
+            progress: None,
             kind: 1,
             parent: Some(0),
             text: "a".repeat(MAX_STRING_BYTES),

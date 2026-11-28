@@ -1,0 +1,448 @@
+// uVM physical ESP32-S3 host. Project license not yet selected.
+// The application is verified bytecode or genuine LLVM functions; no source evaluation.
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    fmt::Write as _,
+    io::{self, Read},
+    rc::Rc,
+};
+use uvm_lvgl::{PixelFormat, Renderer};
+use uvm_runtime::{
+    platform::{Connection, HardwareDescription, PlatformHardware},
+    ExternalAssetSource, Runtime,
+};
+mod application {
+    include!(concat!(env!("OUT_DIR"), "/app.rs"));
+}
+include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+
+extern "C" {
+    fn uvm_gpio_open(pin: u32, output: u32, initial: u32, pull: u32) -> i32;
+    fn uvm_gpio_read(pin: u32) -> i32;
+    fn uvm_gpio_write(pin: u32, value: u32) -> i32;
+    fn uvm_gpio_close(pin: u32);
+    fn uvm_uart_open(
+        port: u32,
+        tx: u32,
+        rx: u32,
+        baud: u32,
+        bits: u32,
+        parity: u32,
+        stop: u32,
+    ) -> i32;
+    fn uvm_uart_read(port: u32, bytes: *mut u8, len: u32) -> i32;
+    fn uvm_uart_write_some(port: u32, bytes: *const u8, len: u32) -> i32;
+    fn uvm_uart_close(port: u32);
+    fn uvm_display_open(
+        port: u32,
+        width: u32,
+        height: u32,
+        sck: i32,
+        mosi: i32,
+        miso: i32,
+        cs: i32,
+        dc: i32,
+        reset: i32,
+        hz: u32,
+        mode: u32,
+    ) -> i32;
+    fn uvm_display_flush(x1: i32, y1: i32, x2: i32, y2: i32, pixels: *const u8, len: u32) -> i32;
+    fn uvm_display_close();
+    fn uvm_asset_read(offset: u32, bytes: *mut u8, len: u32) -> i32;
+    fn uvm_console_read(bytes: *mut u8, len: u32) -> i32;
+    fn uvm_delay(ms: u32);
+    fn uvm_reboot();
+}
+fn checked(code: i32, operation: &str) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{operation}: ESP-IDF error {code:#x}"))
+    }
+}
+const TX_LIMIT: usize = 65536;
+#[derive(Default)]
+struct Device {
+    gpios: Vec<u16>,
+    ports: Vec<u8>,
+    tx: [VecDeque<u8>; 3],
+    display: Option<(u32, u32)>,
+    generation: u64,
+}
+struct Hardware(Rc<RefCell<Device>>);
+impl PlatformHardware for Hardware {
+    fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String> {
+        self.shutdown();
+        if hardware.target != "uvm-esp32s3-reference" || hardware.chip != "esp32s3" {
+            return Err("Firmware requires the uvm-esp32s3-reference target".into());
+        }
+        let mut device = self.0.borrow_mut();
+        for gpio in &hardware.gpios {
+            checked(
+                unsafe {
+                    uvm_gpio_open(
+                        gpio.pin as u32,
+                        gpio.direction.into(),
+                        gpio.initial.into(),
+                        gpio.pull.into(),
+                    )
+                },
+                "GPIO configure",
+            )?;
+            device.gpios.push(gpio.pin as u16);
+        }
+        for port in &hardware.uarts {
+            checked(
+                unsafe {
+                    uvm_uart_open(
+                        port.port.into(),
+                        port.tx as u32,
+                        port.rx as u32,
+                        port.baud_rate as u32,
+                        port.data_bits.into(),
+                        port.parity.into(),
+                        port.stop_bits.into(),
+                    )
+                },
+                "UART configure",
+            )?;
+            device.ports.push(port.port);
+        }
+        if let Some(display) = &hardware.display {
+            if display.driver != "st7789" {
+                return Err("Physical reference display supports ST7789 over SPI".into());
+            }
+            let Connection::Spi {
+                bus,
+                cs,
+                dc,
+                reset,
+                frequency,
+                mode,
+            } = &display.connection
+            else {
+                return Err("Physical display requires SPI wiring".into());
+            };
+            let bus = hardware.buses.get(*bus).ok_or("Display bus is missing")?;
+            checked(
+                unsafe {
+                    uvm_display_open(
+                        bus.port.into(),
+                        display.width as u32,
+                        display.height as u32,
+                        bus.pin_a as i32,
+                        bus.pin_b as i32,
+                        bus.pin_c.map_or(-1, |p| p as i32),
+                        cs.map_or(-1, |p| p as i32),
+                        *dc as i32,
+                        reset.map_or(-1, |p| p as i32),
+                        *frequency as u32,
+                        (*mode).into(),
+                    )
+                },
+                "ST7789 configure",
+            )?;
+            device.display = Some((display.width as u32, display.height as u32));
+        }
+        Ok(())
+    }
+    fn gpio_read(&mut self, pin: u16) -> Result<bool, String> {
+        match unsafe { uvm_gpio_read(pin.into()) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("GPIO read failed".into()),
+        }
+    }
+    fn gpio_write(&mut self, pin: u16, value: bool) -> Result<(), String> {
+        checked(
+            unsafe { uvm_gpio_write(pin.into(), value.into()) },
+            "GPIO write",
+        )
+    }
+    fn serial_write(&mut self, port: u8, bytes: &[u8]) -> Result<(), String> {
+        let mut device = self.0.borrow_mut();
+        if !device.ports.contains(&port) {
+            return Err("UART is not open".into());
+        }
+        let total: usize = device.tx.iter().map(VecDeque::len).sum();
+        if bytes.len() > TX_LIMIT.saturating_sub(total) {
+            return Err("Physical UART transmit queue exceeds 64 KiB".into());
+        }
+        device.tx[usize::from(port)].extend(bytes);
+        Ok(())
+    }
+    fn shutdown(&mut self) {
+        let mut device = self.0.borrow_mut();
+        unsafe {
+            uvm_display_close();
+        }
+        device.display = None;
+        for pin in device.gpios.drain(..) {
+            unsafe {
+                uvm_gpio_close(pin.into());
+            }
+        }
+        for port in device.ports.drain(..) {
+            unsafe {
+                uvm_uart_close(port.into());
+            }
+        }
+        for queue in &mut device.tx {
+            queue.clear();
+        }
+        device.generation = device.generation.wrapping_add(1);
+    }
+}
+struct FlashAssets;
+struct FlashReader {
+    offset: u32,
+    remaining: usize,
+}
+impl Read for FlashReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let length = bytes.len().min(self.remaining);
+        if length == 0 {
+            return Ok(0);
+        }
+        let code = unsafe { uvm_asset_read(self.offset, bytes.as_mut_ptr(), length as u32) };
+        if code != 0 {
+            return Err(io::Error::other(format!("Flash asset read: {code:#x}")));
+        }
+        self.offset += length as u32;
+        self.remaining -= length;
+        Ok(length)
+    }
+}
+impl ExternalAssetSource for FlashAssets {
+    fn open(&self, path: &str) -> Result<Box<dyn Read>, String> {
+        let (_, offset, length) = ASSETS
+            .iter()
+            .find(|(name, _, _)| *name == path)
+            .ok_or("Asset is absent from firmware flash manifest")?;
+        Ok(Box::new(FlashReader {
+            offset: *offset,
+            remaining: *length,
+        }))
+    }
+}
+fn output(snapshot: &Value) {
+    if let Some(logs) = snapshot["logs"].as_array() {
+        for (index, message) in logs.iter().enumerate() {
+            println!(
+                "console.{}: {}",
+                snapshot["logLevels"][index].as_str().unwrap_or("log"),
+                message.as_str().unwrap_or("")
+            );
+        }
+    }
+    if snapshot["type"] == "error" {
+        println!("console.error: {}", snapshot["message"]);
+    }
+    if snapshot["faulted"] == true {
+        let failure = &snapshot["failure"];
+        println!(
+            "console.error: {}: {} ({} in {}, pc {})",
+            failure["name"].as_str().unwrap_or("SystemPanic"),
+            failure["message"].as_str().unwrap_or("Application failed"),
+            failure["phase"].as_str().unwrap_or("unknown phase"),
+            failure["function"].as_str().unwrap_or("unknown function"),
+            failure["pc"]
+        );
+    }
+}
+fn refresh(
+    runtime: &Runtime,
+    device: &Rc<RefCell<Device>>,
+    renderer: &mut Option<(u64, Renderer)>,
+    snapshot: &str,
+) -> Result<(), String> {
+    let snapshot: Value = serde_json::from_str(snapshot).map_err(|e| e.to_string())?;
+    output(&snapshot);
+    let (display, generation) = {
+        let device = device.borrow();
+        (device.display, device.generation)
+    };
+    let Some((width, height)) = display else {
+        *renderer = None;
+        return Ok(());
+    };
+    if renderer.as_ref().is_none_or(|(old, _)| *old != generation) {
+        let mut next = Renderer::with_cache_budget(&snapshot["assets"], 1024 * 1024)?;
+        next.set_pixel_format(PixelFormat::Rgb565);
+        *renderer = Some((generation, next));
+    }
+    let (_, renderer) = renderer.as_mut().unwrap();
+    renderer.sync(&snapshot)?;
+    renderer.render(
+        width,
+        height,
+        !runtime.is_faulted(),
+        |id| runtime.read_asset(id),
+        |area, pixels| {
+            checked(
+                unsafe {
+                    uvm_display_flush(
+                        area.x1 as i32,
+                        area.y1 as i32,
+                        area.x2 as i32,
+                        area.y2 as i32,
+                        pixels.as_ptr(),
+                        pixels.len() as u32,
+                    )
+                },
+                "Display flush",
+            )
+        },
+    )
+}
+fn command(
+    runtime: &mut Runtime,
+    device: &Rc<RefCell<Device>>,
+    renderer: &mut Option<(u64, Renderer)>,
+    line: &str,
+) {
+    let mut mapped = String::new();
+    let line = if let Some(position) = line.strip_prefix("touch ") {
+        let values: Vec<_> = position.split_whitespace().collect();
+        if values.len() != 2 {
+            println!("console.error: touch expects x y");
+            return;
+        }
+        let (Ok(x), Ok(y)) = (values[0].parse::<f64>(), values[1].parse::<f64>()) else {
+            return;
+        };
+        let Some(id) = renderer.as_ref().and_then(|(_, r)| r.hit_test(x, y)) else {
+            return;
+        };
+        write!(mapped, "click {id}").unwrap();
+        &mapped
+    } else {
+        line
+    };
+    if line == "reboot" {
+        unsafe {
+            uvm_reboot();
+        }
+        return;
+    }
+    if !(line == "reset"
+        || line == "dispose"
+        || line == "snapshot"
+        || line.starts_with("click ")
+        || line.starts_with("serial "))
+    {
+        println!("console.error: supported commands: reset, dispose, snapshot, click ID, touch X Y, reboot");
+        return;
+    }
+    if let Some(snapshot) = runtime.command(line) {
+        if line == "snapshot" {
+            println!("{snapshot}");
+            return;
+        }
+        if let Err(error) = refresh(runtime, device, renderer, &snapshot) {
+            println!("console.error: Renderer failure: {error}");
+            runtime.command("dispose");
+            *renderer = None;
+        }
+    }
+}
+fn run() -> Result<(), String> {
+    #[cfg(uvm_aot)]
+    let (mut package, compiled) = {
+        let (p, c) = application::compiled_package()?;
+        (p, Some(c))
+    };
+    #[cfg(not(uvm_aot))]
+    let (mut package, compiled) = (application::package()?, None);
+    package.set_asset_source(Box::new(FlashAssets));
+    let device = Rc::new(RefCell::new(Device::default()));
+    let mut runtime = Runtime::new_platform(
+        package,
+        100000,
+        compiled,
+        Box::new(Hardware(device.clone())),
+    )?;
+    let mut renderer = None;
+    let snapshot = runtime.snapshot_json()?;
+    if let Err(error) = refresh(&runtime, &device, &mut renderer, &snapshot) {
+        println!("console.error: Renderer failure: {error}");
+        runtime.command("dispose");
+        renderer = None;
+    }
+    let mut line = Vec::with_capacity(1024);
+    let mut overflow = false;
+    let mut bytes = [0u8; 256];
+    loop {
+        let ports = device.borrow().ports.clone();
+        for port in ports {
+            if !device.borrow().ports.contains(&port) {
+                break;
+            }
+            let written = {
+                let mut device = device.borrow_mut();
+                let queue = &mut device.tx[usize::from(port)];
+                let (front, back) = queue.as_slices();
+                let slice = if front.is_empty() { back } else { front };
+                let written = unsafe {
+                    uvm_uart_write_some(port.into(), slice.as_ptr(), slice.len().min(256) as u32)
+                };
+                if written > 0 {
+                    queue.drain(..written as usize);
+                }
+                written
+            };
+            if written < 0 {
+                println!("console.error: UART{port} transmitter failed; reset required");
+                runtime.command("dispose");
+                renderer = None;
+                break;
+            }
+            let received =
+                unsafe { uvm_uart_read(port.into(), bytes.as_mut_ptr(), bytes.len() as u32) };
+            if received < 0 {
+                println!("console.error: UART{port} receiver failed; reset required");
+                runtime.command("dispose");
+                renderer = None;
+                break;
+            }
+            if received > 0 {
+                let mut event = format!("serial {port} ");
+                for byte in &bytes[..received as usize] {
+                    write!(event, "{byte:02x}").unwrap();
+                }
+                command(&mut runtime, &device, &mut renderer, &event);
+            }
+        }
+        let count = unsafe { uvm_console_read(bytes.as_mut_ptr(), bytes.len() as u32) };
+        if count > 0 {
+            for byte in &bytes[..count as usize] {
+                if *byte == b'\n' || *byte == b'\r' {
+                    if overflow {
+                        println!("console.error: USB command exceeds 1024 bytes");
+                    } else if !line.is_empty() {
+                        if let Ok(line) = std::str::from_utf8(&line) {
+                            command(&mut runtime, &device, &mut renderer, line.trim());
+                        }
+                    }
+                    line.clear();
+                    overflow = false;
+                } else if line.len() < 1024 && !overflow {
+                    line.push(*byte);
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+        unsafe {
+            uvm_delay(5);
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn uvm_firmware_main() {
+    if let Err(error) = run() {
+        println!("console.error: Firmware startup failed: {error}");
+    }
+}

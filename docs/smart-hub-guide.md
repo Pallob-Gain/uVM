@@ -1,0 +1,94 @@
+# Smart Hub showcase
+
+Hearth is an original uVM example inspired by the warm cards and multi-screen workflow of [LVGL's Smart Hub demo](https://lvgl.io/demos). It includes an overview, EV charging, home controls, an energy summary, and climate control. Its artwork and application are original uVM examples. TypeScript/TSX compiles to a UVM6 package executed by the Rust VM, and the shared LVGL 9.2.2 renderer displays its retained widgets inside the GTK4 simulator.
+
+## Run it
+
+From the repository root:
+
+```sh
+python platforms/lvgl/setup.py
+npm run sim:smart-hub
+```
+
+On Windows PowerShell, use `npm.cmd run sim:smart-hub`. This builds the example and opens the Rust window labeled **GTK4 DESKTOP SIMULATOR**. Alternatively:
+
+```sh
+npm run build:smart-hub
+node tools/uvm.mjs run out/smart-hub.uvm
+```
+
+A window labeled **DESKTOP SIMULATOR** with Tk scrollbars and no GTK4 label is the archived Python host. Close that window and use the command above to launch the current Rust simulator. An already running simulator does not reload host code or a rebuilt package; restart it after updating either. GTK setup requirements are in the [simulator guide](../platforms/desktop-rust/README.md#build-and-run).
+
+The designed display is **800×480 logical pixels**. Use that size to see the full layout. Smaller logical preview sizes do not automatically rearrange the application. The native renderer scales the complete logical display to fit the available window area.
+
+## Explore the screens
+
+| Screen | Interactions |
+| --- | --- |
+| Overview | Open Charging, Smart Home, Smart Meter, or Climate from its card |
+| EV charging | Start/pause a session, then select **Advance 15 min** to advance simulated charge, delivered energy, elapsed time, and the progress ring |
+| Smart Home | Toggle lights, lock/unlock the door, play/pause the simulated music control, or open climate settings |
+| Smart Meter | Switch **Today** / **This week** to change the chart fixture and associated production, consumption, cost, and self-powered percentage |
+| Climate | Adjust temperature in 0.5° steps between 18° and 28°; switch between eco and comfort modes |
+
+**Overview** returns to the dashboard without resetting any state. **Reset application** in the simulator restores the complete initial state, including 62% battery charge, 22.5° target temperature, and the default home controls. Console reports meaningful control actions.
+
+All readings are simulated. The displayed clock/date and weather are fixed design fixtures, charts are bundled fixture images, and the music control does not play audio. Charging advances only when explicitly requested, not with elapsed wall-clock time. The energy/range calculations illustrate UI behavior rather than a physical battery model. No door, charger, thermostat, electrical meter, or other real device is controlled.
+
+## Source organization
+
+- [main.ts](../examples/smart-hub/main.ts) creates the virtual 800×480 display and renders the app.
+- [app.tsx](../examples/smart-hub/app.tsx) declares the state, five retained page trees, controls, and bindings.
+- [assets/generate.py](../examples/smart-hub/assets/generate.py) regenerates seven original geometric PNG source assets using Python's standard library. Generation is optional; PNGs are included in the source tree and are bundled during compilation.
+
+The single component reflects the current compiler subset: general nested user components and component props are not implemented. The separate bootstrap/component/assets layout still keeps configuration and artwork out of the application behavior. Icons and chart pixels are embedded by default. Build with `node tools/uvm.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm` to keep them in adjacent compiled asset files instead. The simulator loads visible-page images on demand into a bounded cache; it never reads source PNGs or executes the generator. See the [assets guide](assets-guide.md) for relocation and cache configuration.
+
+## Retained screens
+
+Use a boolean binding on a non-root View:
+
+```tsx
+const page = state(0);
+// Inside the root View:
+<View visible={page.value === 0}>
+	<Button onClick={() => page.value = 1}>Open settings</Button>
+</View>
+<View visible={page.value === 1}>
+	<Text>Settings</Text>
+	<Button onClick={() => page.value = 0}>Back</Button>
+</View>
+```
+
+Every page is compiled and mounted once. Visibility removes hidden Views from layout but preserves their native widgets, state, subscriptions, and image objects. A hidden ancestor hides all its descendants. Switching screens never reruns startup. Both the GUI and VM prevent clicks on hidden buttons; the runtime rejects a direct hidden-button command before executing its handler.
+
+Hidden pages still consume resources and their bindings can update. Visibility is not lazy loading, disposal, arbitrary conditional JSX, or a scheduler. The root must remain visible; `visible` is unsupported on Text, Button, Image, and Progress.
+
+## Progress and styles
+
+```tsx
+<Progress value={battery.value} variant="ring"
+	style={{ width: 138, height: 138, color: '#f0d5ff', backgroundColor: '#8c62ad' }} />
+```
+
+`Progress` takes a finite numeric percentage from 0 through 100. Its required value is a pure VM binding. Invalid numeric results panic the application in the binding phase; they are not silently clamped. `variant` is static, either `bar` (default) or `ring`. Default dimensions are 160×12 for a bar and 96×96 for a ring. Explicit dimensions are integer pixels from 1 through 1024. A ring displays a center percentage rounded half upward; it renders full and empty endpoints explicitly. Progress has no children or click handler.
+
+Only width, height, color (fill), and backgroundColor (track) apply to Progress. Its outer background inherits its container. The desktop renderer chooses a bounded stroke width from the ring size. These rendering rules do not execute application expressions.
+
+Additional static styles select UVM6:
+
+| Style | Supported widgets and meaning |
+| --- | --- |
+| `borderRadius` | View/Button; integer 0–128 pixels |
+| `borderWidth` | View/Button; integer 0–16 pixels |
+| `borderColor` | View/Button; a short color string |
+| `fontWeight` | View/Text/Button; `normal` or `bold`, inherited through Views |
+| `textAlign` | Text/Button; `left`, `center`, or `right` |
+
+Rounded Views use a painted background with inset content. Effective content padding is the largest of padding, borderWidth, and borderRadius, which keeps children clear of the curved outline. This does not implement arbitrary rounded clipping, shadows, gradients, or CSS layout. The native Rust renderer paints both rounded and unrounded controls; Buttons support mouse, keyboard focus, and disabled state.
+
+## Validation and boundaries
+
+`npm test` checks compilation, package verification, and VM behavior. `npm run test:gui` includes native Rust Smart Hub navigation/reset smoke coverage. The [compiled simulator integration tests](../platforms/desktop-rust/tests/compiled.rs) exercise all four pages through the in-process VM, check visible buttons fit 800×480, retain application state and packaged assets, and verify hidden input rejection and reset. Native smoke tests close their windows and serial workers. The archived Python tests remain optional implementation comparisons.
+
+See [package v6](spec/package-v6.md) for typed binding descriptors and protocol fields. Dynamic property updates are limited to text, View visibility, and Progress value; styles, image sources, widget structure, and progress variant remain static. Theme switching, animation, timers, interactive chart primitives, responsive layouts, and physical Smart Hub device validation remain future work. The shared LVGL renderer supplies the firmware display adapter as well; this desktop showcase does not measure hardware performance.

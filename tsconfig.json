@@ -1,0 +1,19 @@
+{
+	"compilerOptions": {
+		"strict": true,
+		"noEmit": true,
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "Bundler",
+		"paths": {
+			"@uvm/hardware": ["./sdk/hardware/index.ts"],
+			"@uvm/display": ["./sdk/display/index.ts"]
+		},
+		"jsx": "preserve",
+		"types": [],
+		"lib": ["ES2022"],
+		"skipLibCheck": false
+	},
+	"include": ["sdk/**/*.ts", "hardware/**/*.ts", "examples/**/*.ts", "examples/**/*.tsx"],
+	"exclude": ["reference", "node_modules", "out", "target", "examples/native-library", "examples/tft-espi"]
+}

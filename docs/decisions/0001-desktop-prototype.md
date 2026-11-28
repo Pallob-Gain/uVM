@@ -1,6 +1,10 @@
 # Desktop prototype
 
+The initial Python/Tk host described here is now archived. [Decision 0006](0006-rust-desktop-host.md) documents the native Rust replacement; the original VM/compiler boundaries continue to apply.
+
 Status: implementation choice for the first milestone, not a final production architecture.
+
+> **Historical scope:** This record describes the original direct-TSX/UVM1 desktop milestone. [Decision 0002](0002-entry-and-hardware.md) extends it with explicit `main.ts` startup, optional GUI, local imports, compile-time target and SPI/I²C/display declarations, bounded logging, and simulated GPIO under [UVM2](../spec/package-v2.md). Legacy direct `App.tsx` compilation and UVM1 loading remain supported. References below to hardware/native capabilities as future work describe the original milestone: the bounded desktop log/GPIO subset now exists, while general native calls, physical drivers and ESP32-S3 execution remain future work. The original choices and acceptance criteria are retained here as history.
 
 ## Objective
 

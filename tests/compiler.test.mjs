@@ -32,8 +32,22 @@ function decode(buffer) {
 	const widgets = Array.from({ length: u16() }, () => ({ kind: u8(), parent: u16(), text: constants[u16()], style: JSON.parse(constants[u16()]) }));
 	const bindings = Array.from({ length: u16() }, () => ({ widget: u16(), fn: u16() }));
 	const events = Array.from({ length: u16() }, () => ({ widget: u16(), fn: u16() }));
+	let application = null, startup;
+	if (buffer.readUInt16LE(4) === 2) {
+		startup = u16();
+		const target = string(), chip = string(), revision = string();
+		const buses = Array.from({ length: u16() }, () => ({ kind: u8(), port: u8(), pinA: u16(), pinB: u16(), pinC: u16(), frequencyHz: u32() }));
+		const gpios = Array.from({ length: u16() }, () => ({ pin: u16(), direction: u8(), initial: Boolean(u8()), pull: u8() }));
+		let display = null;
+		if (u8()) {
+			display = { driver: string(), width: u16(), height: u16(), connection: u8() };
+			if (display.connection === 1) Object.assign(display, { bus: u16(), cs: u16(), dc: u16(), reset: u16(), frequencyHz: u32(), mode: u8() });
+			else if (display.connection === 2) Object.assign(display, { bus: u16(), address: u8(), reset: u16() });
+		}
+		application = { target, chip, revision, buses, gpios, display };
+	}
 	assert.equal(offset, buffer.length, 'All bytes belong to the documented package sections');
-	return { constants, states, functions, widgets, bindings, events };
+	return { constants, states, functions, widgets, bindings, events, application, startup };
 }
 
 test('counter compiles into a checksummed binary with stable widget and state references', () => {
@@ -118,4 +132,132 @@ test('unknown JSX properties and dynamic styles are rejected', () => {
 test('state initializers cannot execute source and non-finite literals are rejected', () => {
 	assert.throws(() => compileSource(app('const count = state(1 + 2); return <View/>;')), /static scalar literal/);
 	assert.throws(() => compileSource(app('const count = state(1e999); return <View/>;')), /finite/);
+});
+
+const componentSource = `import { View, Text, Button } from '@uvm/ui';
+import { state } from '@uvm/core';
+export function App() { const count = state(0); return <View><Text>Count: {count.value}</Text>
+<Button onClick={() => count.value++}>Increment</Button></View>; }`;
+
+test('main.ts compiles a display-free startup with logging and scalar state', () => {
+	const binary = compileSource(`import { log, state } from '@uvm/core';
+		const count = state(0); count.value = 2; const first = count.value; log(first);`, { fileName: 'main.ts' });
+	assert.equal(binary.toString('ascii', 0, 4), 'UVM2');
+	assert.equal(binary.readUInt16LE(4), 2);
+	assert.equal(binary.readUInt16LE(6), 2);
+	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
+	const output = decode(binary);
+	assert.deepEqual(output.widgets, []);
+	assert.equal(output.application.target, 'desktop');
+	assert.equal(output.application.display, null);
+	assert.equal(output.functions[output.startup].name, 'startup');
+	assert.ok(output.functions[output.startup].instructions.some(instruction => instruction[0] === 18));
+	assert.ok(output.functions[output.startup].instructions.some(instruction => instruction[0] === 2));
+});
+
+test('named component imports and explicit target pins become a complete SPI display descriptor', () => {
+	const source = `import { createDisplay } from '@uvm/display'; import { render } from '@uvm/ui';
+		import { spi } from '@uvm/hardware'; import { target } from '@uvm/target';
+		import { App as Counter } from './App';
+		const bus = spi.open({port:'SPI2', pins:{sck:target.pins.DISPLAY_SCK, mosi:target.pins.DISPLAY_MOSI}});
+		const display = createDisplay({driver:'st7789',width:320,height:240,
+			connection:{bus, cs:target.pins.DISPLAY_CS, dc:target.pins.DISPLAY_DC, reset:target.pins.DISPLAY_RESET}});
+		render(Counter, {display});`;
+	const output = decode(compileSource(source, { fileName: 'virtual-project/main.ts', target: 'uvm-esp32s3-reference', files: { 'App.tsx': componentSource } }));
+	assert.equal(output.application.chip, 'esp32s3');
+	assert.deepEqual(output.application.buses, [{ kind: 0, port: 2, pinA: 12, pinB: 11, pinC: 65535, frequencyHz: 0 }]);
+	assert.deepEqual(output.application.display, { driver: 'st7789', width: 320, height: 240, connection: 1, bus: 0, cs: 10, dc: 9, reset: 8, frequencyHz: 20000000, mode: 0 });
+	assert.equal(output.widgets.length, 3);
+	assert.deepEqual(output.states, [{ name: 'count', initial: 0 }]);
+});
+
+test('headless GPIO uses resource indices, pulled input defaults and executable read/write opcodes', () => {
+	const source = `import {log as print} from '@uvm/core'; import {gpio as pins} from '@uvm/hardware';
+		const led = pins.output({pin:7}); const button = pins.input({pin:6,pull:'up'});
+		const alias = led; alias.write(button.read()); print(alias.read());`;
+	const output = decode(compileSource(source, { fileName: 'main.ts', target: 'uvm-esp32s3-reference' }));
+	assert.deepEqual(output.application.gpios, [{ pin: 7, direction: 1, initial: false, pull: 0 }, { pin: 6, direction: 0, initial: true, pull: 1 }]);
+	const instructions = output.functions[output.startup].instructions;
+	assert.deepEqual(instructions.filter(instruction => instruction[0] === 20).map(instruction => instruction[2]), [1, 0]);
+	assert.deepEqual(instructions.filter(instruction => instruction[0] === 19).map(instruction => instruction[2]), [0]);
+	assert.equal(output.widgets.length, 0);
+});
+
+test('I2C display configuration and imported static dimensions are resolved without source execution', () => {
+	const source = `import {createDisplay} from '@uvm/display'; import {render} from '@uvm/ui'; import {i2c} from '@uvm/hardware';
+		import {App} from './App'; import {width,height} from './dimensions';
+		const bus=i2c.open({port:'I2C0',pins:{sda:4,scl:5}});
+		const display=createDisplay({driver:'ssd1306',width,height,connection:{bus,address:0x3c}}); render(App,{display});`;
+	const output = decode(compileSource(source, { fileName: 'main.ts', target: 'uvm-esp32s3-reference', files: { 'App.tsx': componentSource, 'dimensions.ts': 'export const width=128; export const height=64;' } }));
+	assert.deepEqual(output.application.buses, [{ kind: 1, port: 0, pinA: 4, pinB: 5, pinC: 65535, frequencyHz: 400000 }]);
+	assert.deepEqual(output.application.display, { driver: 'ssd1306', width: 128, height: 64, connection: 2, bus: 0, address: 0x3c, reset: 65535 });
+});
+
+test('unused imported module side effects and entry cycles are rejected at their source', () => {
+	const source = `import {log} from '@uvm/core'; import {unused} from './side-effects'; log('start');`;
+	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'side-effects.ts': `import {log} from '@uvm/core'; export const unused=1; log('must not disappear');` } }), /side-effects\.ts:\d+:\d+:.*top-level/);
+	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'side-effects.ts': `import {log} from '@uvm/core'; export const unused=log('must not disappear');` } }), /side-effects\.ts:\d+:\d+:.*static scalar/);
+	assert.throws(() => compileSource(`import {unused} from './other'; export const value=1;`, {
+		fileName: 'main.ts', files: { 'other.ts': `import {value} from './main'; export const unused=1;` },
+	}), /Circular.*imports/);
+});
+
+test('bootstrap configuration rejects conflicting pins, unknown aliases, and unmounted displays', () => {
+	assert.throws(() => compileSource(`import {gpio} from '@uvm/hardware'; const a=gpio.output({pin:7}); const b=gpio.input({pin:7});`, { fileName: 'main.ts' }), /conflicts/);
+	assert.throws(() => compileSource(`import {gpio} from '@uvm/hardware'; import {target} from '@uvm/target'; const a=gpio.output({pin:target.pins.TYPO});`, { fileName: 'main.ts' }), /Unknown static property.*TYPO/);
+	assert.throws(() => compileSource(`import {createDisplay} from '@uvm/display'; const display=createDisplay({driver:'virtual',width:320,height:240});`, { fileName: 'main.ts' }), /created display must be used/);
+	assert.throws(() => compileSource(app('return <View/>;'), { target: 'desktop' }), /legacy App\.tsx/);
+});
+
+test('hardware resource opens inside components and mutable bootstrap configuration are rejected', () => {
+	const main = `import {createDisplay} from '@uvm/display'; import {render} from '@uvm/ui'; import {App} from './App';
+		const display=createDisplay({driver:'virtual',width:320,height:240}); render(App,{display});`;
+	assert.throws(() => compileSource(main, { fileName: 'main.ts', files: { 'App.tsx': `import {View} from '@uvm/ui'; import {gpio} from '@uvm/hardware';
+		export function App(){const pin=gpio.output({pin:7}); return <View/>;}` } }), /App\.tsx:\d+:\d+:.*Component declarations/);
+	assert.throws(() => compileSource(`import {gpio} from '@uvm/hardware'; let number=7; const led=gpio.output({pin:number});`, { fileName: 'main.ts' }), /Configuration requires a const/);
+});
+
+test('global console.log uses one existing LOG per call and scalar TEXT conversions', () => {
+	const output = decode(compileSource(`console.log(); console.log('values', 2, true, null);`, { fileName: 'main.ts' }));
+	const instructions = output.functions[output.startup].instructions;
+	assert.equal(instructions.filter(instruction => instruction[0] === 18).length, 2);
+	assert.equal(instructions.filter(instruction => instruction[0] === 17).length, 4);
+	const firstLog = instructions.findIndex(instruction => instruction[0] === 18);
+	const empty = instructions.slice(0, firstLog).find(instruction => instruction[0] === 0 && instruction[1] === instructions[firstLog][1]);
+	assert.equal(output.constants[empty[2]], '');
+	assert.ok(output.constants.includes(' '));
+	assert.ok(instructions.every(instruction => instruction[0] <= 20), 'No additional ABI opcode is introduced');
+});
+
+test('console arguments preserve left-to-right effects and are evaluated exactly once', () => {
+	const output = decode(compileSource(`import {state} from '@uvm/core'; const count=state(0);
+		console.log(count.value++, count.value++, count.value);`, { fileName: 'main.ts' }));
+	const instructions = output.functions[output.startup].instructions;
+	assert.deepEqual(instructions.filter(instruction => [1, 2, 18].includes(instruction[0])).map(instruction => instruction[0]), [1, 2, 1, 2, 1, 18]);
+	assert.equal(instructions.filter(instruction => instruction[0] === 17).length, 3);
+});
+
+test('console rejects unsupported methods, objects, void, coercive any and call syntax', () => {
+	for (const source of [
+		`console.warn('unsupported');`,
+		`console.log({value: 1});`,
+		`console.log(console.log('inner'));`,
+		`const value:any=1; console.log(value);`,
+		`console?.log('optional');`,
+		`console.log?.('optional');`,
+		`console.log<number>(1);`,
+		`console.log(...[1, 2]);`,
+	]) assert.throws(() => compileSource(source, { fileName: 'main.ts' }), /main\.ts:\d+:\d+:/);
+});
+
+test('a shadowed console is never recognized as the SDK intrinsic', () => {
+	assert.throws(() => compileSource(`{ let console:any=0; console.log('not the SDK'); }`, { fileName: 'main.ts' }), /Only global console\.log/);
+});
+
+test('console logging remains forbidden in reactive bindings and legacy UVM1 handlers', () => {
+	const source = `import {createDisplay} from '@uvm/display'; import {render} from '@uvm/ui'; import {App} from './App';
+		const display=createDisplay({driver:'virtual',width:320,height:240}); render(App,{display});`;
+	assert.throws(() => compileSource(source, { fileName: 'main.ts', files: { 'App.tsx': `import {View,Text} from '@uvm/ui';
+		export function App(){return <View><Text>{console.log('bad binding')}</Text></View>;}` } }), /Reactive bindings cannot call console\.log/);
+	assert.throws(() => compileSource(app(`return <View><Button onClick={() => console.log('requires UVM2')}>Log</Button></View>;`)), /Unsupported expression: CallExpression/);
 });
